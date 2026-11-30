@@ -121,6 +121,8 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
 #ifdef ENABLE_THREADS
     if (wpc->num_workers && !wpc->workers)
         wpc->workers = workersInit (wpc->num_workers, 0);
+
+    wpc->worker_errors = 0;
 #endif
 
 #ifdef ENABLE_LEGACY
@@ -497,7 +499,7 @@ static void *unpack_samples_work (void *context, void *worker)
 
     if (cxt->wps->mute_error) {                 // this is where we pass back decoding errors,
         workerSync (worker);                    // but it must be single-threaded to do this
-        ((WavpackContext *) cxt->wps->wpc)->crc_errors++;
+        ((WavpackContext *) cxt->wps->wpc)->worker_errors++;
     }
 
     if (cxt->wps->wps_copy) {                   // if a copy, free the WavpackStream context
@@ -527,6 +529,11 @@ static void worker_threads_finish (WavpackContext *wpc)
 {
     if (wpc->workers)
         workersWaitAllJobs (wpc->workers);
+
+    if (wpc->worker_errors) {
+        wpc->crc_errors += wpc->worker_errors;
+        wpc->worker_errors = 0;
+    }
 }
 
 // Return TRUE if there is a worker thread available. Obviously this depends on
