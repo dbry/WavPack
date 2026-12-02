@@ -132,7 +132,7 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
 
     while (samples) {
         WavpackStream *wps = wpc->streams [0];
-        int stream_index = 0;
+        int stream_index = 0, block_end;
 
         // if we have no raw block buffered (e.g. a failed seek freed the streams), or the
         // current block has no audio, or it's not the first block of a multichannel
@@ -259,6 +259,7 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
             wpc->crc_errors++;
 
         wps->init_done = TRUE;
+        block_end = (wps->sample_index + samples_to_unpack == GET_BLOCK_INDEX (wps->wphdr) + wps->wphdr.block_samples);
 
         // if this block is not the final block of a multichannel sequence (and we're not truncating
         // to stereo), then enter this conditional block...otherwise we just unpack the samples directly
@@ -315,6 +316,7 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
                         wps->wphdr.ckSize = sizeof (WavpackHeader) - 8;
                         wps->wphdr.block_samples = 0;
                         memcpy (wps->blockbuff, &wps->wphdr, 32);
+                        wpc->crc_errors++;
                     }
 
                     // potentially adjusting block_index must be done AFTER verifying block
@@ -354,14 +356,16 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
                 {
                     unpack_samples_interleave (wps, bptr, offset, temp_buffer, samples_to_unpack);
 
-                    if (wps->sample_index == GET_BLOCK_INDEX (wps->wphdr) + wps->wphdr.block_samples && wps->mute_error)
+                    if (wps->wphdr.block_samples && wps->sample_index == GET_BLOCK_INDEX (wps->wphdr) + wps->wphdr.block_samples && wps->mute_error)
                         wpc->crc_errors++;
                 }
 
                 if (wps->wphdr.flags & MONO_FLAG)
                     offset++;
                 else if (offset == num_channels - 1) {
-                    wpc->crc_errors++;
+                    if (block_end)
+                        wpc->crc_errors++;
+
                     offset++;
                 }
                 else
@@ -394,7 +398,8 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
                 else
                     memset (bptr, 0, samples_to_unpack * num_channels * 4);
 
-                wpc->crc_errors++;
+                if (block_end || file_done)
+                    wpc->crc_errors++;
             }
 
             // go back to the first stream (we're going to leave them all loaded for now because they might have more samples)
@@ -406,7 +411,9 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
         else if (!(wps->wphdr.flags & MONO_FLAG) && (num_channels == 1 || wpc->reduced_channels == 1)) {
             memset (bptr, 0, samples_to_unpack * sizeof (*bptr));
             wps->sample_index += samples_to_unpack;
-            wpc->crc_errors++;
+
+            if (block_end)
+                wpc->crc_errors++;
         }
 #ifdef ENABLE_THREADS
         // This is where temporal multithreaded decoding occurs. If there's a worker thread available, and no errors
@@ -497,9 +504,11 @@ static void *unpack_samples_work (void *context, void *worker)
 
     unpack_samples_interleave (cxt->wps, cxt->outbuf, cxt->offset, temp_buffer, cxt->samcnt);
 
-    if (cxt->wps->mute_error) {                 // this is where we pass back decoding errors,
-        workerSync (worker);                    // but it must be single-threaded to do this
-        ((WavpackContext *) cxt->wps->wpc)->worker_errors++;
+    if (cxt->wps->wphdr.block_samples &&
+        cxt->wps->sample_index == GET_BLOCK_INDEX (cxt->wps->wphdr) + cxt->wps->wphdr.block_samples &&
+        cxt->wps->mute_error) {                 // this is where we pass back decoding errors,
+            workerSync (worker);                // but it must be single-threaded to do this
+            ((WavpackContext *) cxt->wps->wpc)->worker_errors++;
     }
 
     if (cxt->wps->wps_copy) {                   // if a copy, free the WavpackStream context
