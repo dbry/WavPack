@@ -592,8 +592,15 @@ static int read_config_info (WavpackContext *wpc, WavpackMetadata *wpmd)
         // honor it now (but this has been replaced with NEW_CONFIG)
 
         if (bytecnt) {
-            wpc->config.qmode = (wpc->config.qmode & ~0xff) | *byteptr;
+            int qmode = wpc->config.qmode = (wpc->config.qmode & ~0xff) | *byteptr;
             wpc->version_five = 1;
+
+            // verify that qmode is internally consistent and matches DSD_FLAG in WavPack header
+
+            if ((!(qmode & QMODE_DSD_AUDIO) && (qmode & QMODE_DSD_IN_BLOCKS))       ||
+                ((qmode & QMODE_DSD_LSB_FIRST) && (qmode & QMODE_DSD_MSB_FIRST))    ||
+                (!(qmode & QMODE_DSD_AUDIO) != !(wpc->streams [0]->wphdr.flags & DSD_FLAG)))
+                    return FALSE;
         }
     }
 
@@ -604,7 +611,7 @@ static int read_config_info (WavpackContext *wpc, WavpackMetadata *wpmd)
 
 static int read_new_config_info (WavpackContext *wpc, WavpackMetadata *wpmd)
 {
-    int bytecnt = wpmd->byte_length;
+    int bytecnt = wpmd->byte_length, qmode = 0;
     unsigned char *byteptr = (unsigned char *)wpmd->data;
 
     wpc->version_five = 1;      // just having this block signals version 5.0
@@ -620,8 +627,15 @@ static int read_new_config_info (WavpackContext *wpc, WavpackMetadata *wpmd)
 
     if (bytecnt >= 2) {
         wpc->file_format = *byteptr++;
-        wpc->config.qmode = (wpc->config.qmode & ~0xff) | *byteptr++;
+        qmode = wpc->config.qmode = (wpc->config.qmode & ~0xff) | *byteptr++;
         bytecnt -= 2;
+
+        // verify that qmode is internally consistent and matches DSD_FLAG in WavPack header
+
+        if ((!(qmode & QMODE_DSD_AUDIO) && (qmode & QMODE_DSD_IN_BLOCKS))       ||
+            ((qmode & QMODE_DSD_LSB_FIRST) && (qmode & QMODE_DSD_MSB_FIRST))    ||
+            (!(qmode & QMODE_DSD_AUDIO) != !(wpc->streams [0]->wphdr.flags & DSD_FLAG)))
+                return FALSE;
 
         // another byte indicates a channel layout
 
