@@ -60,10 +60,10 @@ static void unpack_samples_interleave (WavpackStream *wps, int32_t *outbuf, int 
 
 #ifdef ENABLE_DSD
     if (wps->wphdr.flags & DSD_FLAG)
-        unpack_dsd_samples (wps, tmpbuf, samcnt);
+        samcnt = unpack_dsd_samples (wps, tmpbuf, samcnt);
     else
 #endif
-        unpack_samples (wps, tmpbuf, samcnt);
+        samcnt = unpack_samples (wps, tmpbuf, samcnt);
 
     // if the block is mono, copy the samples from the single channel into the destination
     // using num_channels as the stride
@@ -315,6 +315,7 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
                         wps->wphdr.ckSize = sizeof (WavpackHeader) - 8;
                         wps->wphdr.block_samples = 0;
                         memcpy (wps->blockbuff, &wps->wphdr, 32);
+                        wpc->crc_errors++;
                     }
 
                     // potentially adjusting block_index must be done AFTER verifying block
