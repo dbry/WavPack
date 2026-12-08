@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ 'macos-15-intel', 'macos-15' ] # Use macos-15-intel for x86_64 and macos-15 until macos-latest is reliable
+        runner: [ 'macos-15-intel' ] # Use macos-15-intel for x86_64 only until macos-latest is reliable
         buildtype: [ 'debug', 'release' ]
     runs-on: ${{ matrix.runner }}
     steps:
