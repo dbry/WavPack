@@ -115,8 +115,14 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
     int num_channels = wpc->config.num_channels, file_done = FALSE;
     uint32_t bcount, samples_unpacked = 0, samples_to_unpack;
     int32_t *bptr = buffer;
+    char zero_fill = 0;
 
-    memset (buffer, 0, (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples * sizeof (int32_t));
+#ifdef ENABLE_DSD
+    if (wpc->streams [0]->wphdr.flags & DSD_FLAG)
+        zero_fill = 0x55;
+#endif
+
+    memset (buffer, zero_fill, (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples * sizeof (int32_t));
 
 #ifdef ENABLE_THREADS
     if (wpc->num_workers && !wpc->workers)
