@@ -42,10 +42,11 @@ static void unpack_samples_interleave (WavpackStream *wps, int32_t *outbuf, int 
     int num_channels = wps->wpc->config.num_channels;
     int32_t *src = tmpbuf, *dst = outbuf + offset;
 
-    // if the number of channels in the stream exactly matches the channels in the file, we
-    // don't actually have to interleave and can render directly without the temp buffer
+    // if the number of channels in the stream exactly matches the channels in the file, and
+    // the offset is zero, we don't actually have to interleave and can render directly
+    // without the temp buffer
 
-    if (num_channels == (wps->wphdr.flags & MONO_FLAG ? 1 : 2)) {
+    if (!offset && num_channels == (wps->wphdr.flags & MONO_FLAG ? 1 : 2)) {
 #ifdef ENABLE_DSD
         if (wps->wphdr.flags & DSD_FLAG)
             unpack_dsd_samples (wps, outbuf, samcnt);
@@ -115,14 +116,13 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
     int num_channels = wpc->config.num_channels, file_done = FALSE;
     uint32_t bcount, samples_unpacked = 0, samples_to_unpack;
     int32_t *bptr = buffer;
-    char zero_fill = 0;
 
 #ifdef ENABLE_DSD
-    if (wpc->streams [0]->wphdr.flags & DSD_FLAG)
-        zero_fill = 0x55;
+    if (!wpc->stream3 && (wpc->streams [0]->wphdr.flags & DSD_FLAG))
+        memset (buffer, 0x55, (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples * sizeof (int32_t));
+    else
 #endif
-
-    memset (buffer, zero_fill, (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples * sizeof (int32_t));
+    memset (buffer, 0, (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples * sizeof (int32_t));
 
 #ifdef ENABLE_THREADS
     if (wpc->num_workers && !wpc->workers)
