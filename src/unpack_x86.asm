@@ -87,6 +87,10 @@ _unpack_decorr_stereo_pass_cont_x86:
         je      term_minus_2_entry
         cmp     eax, -3
         je      term_minus_3_entry
+        cmp     eax, 1
+        je      term_1_entry
+        cmp     eax, 2
+        je      term_2_entry
 
 ;
 ; registers during default term processing loop:
@@ -119,6 +123,120 @@ default_term_entry:
         pxor    mm4, mm4                    ; mm4 = zero (for pcmpeqd)
         jmp     default_term_loop
 
+;
+; Term 1 is the default loop with the correlation sample (the previous result) kept in mm3
+; instead of being read back from the buffer right after it was stored, which put a store
+; forwarding delay into the loop's dependency chain (term 1 was slower than terms 17 and 18).
+; Same registers as the default loop, plus mm1 to hold the new result.
+;
+
+term_1_entry:
+        mov     eax, 512
+        movd    mm7, eax
+        punpckldq mm7, mm7                  ; mm7 = round (512)
+        mov     edx, [ebp+8]                ; edx = *dpp
+        mov     eax, [edx+4]
+        movd    mm6, eax
+        punpckldq mm6, mm6                  ; mm6 = delta (0-7)
+        mov     eax, 0FFFFh                 ; mask high weights to zero for PMADDWD
+        movd    mm5, eax
+        punpckldq mm5, mm5                  ; mm5 = weight mask 0x0000FFFF0000FFFF
+        pand    mm5, [edx+8]                ; mm5 = weight_AB masked to 16 bits
+        pxor    mm4, mm4                    ; mm4 = zero (for pcmpeqd)
+        movq    mm3, [edi-8]                ; mm3 = sam_AB (previous sample)
+        jmp     term_1_loop
+
+        align  64
+term_1_loop:
+        movq    mm1, mm3
+        movq    mm0, mm3
+        paddd   mm1, mm1
+        psrld   mm0, 15
+        psrlw   mm1, 1
+        pmaddwd mm0, mm5
+        pmaddwd mm1, mm5
+        movq    mm2, [edi]                  ; mm2 = left_right
+        pslld   mm0, 5
+        paddd   mm1, mm7                    ; add 512 for rounding
+        psrad   mm1, 10
+        paddd   mm0, mm2
+        paddd   mm1, mm0                    ; mm1 = result (next sam_AB)
+        movq    [edi], mm1                  ; store result
+        movq    mm0, mm3
+        pxor    mm0, mm2
+        psrad   mm0, 31                     ; mm0 = sign (sam_AB ^ left_right)
+        add     edi, 8
+        pcmpeqd mm2, mm4                    ; mm2 = 1s if left_right was zero
+        pcmpeqd mm3, mm4                    ; mm3 = 1s if sam_AB was zero
+        por     mm2, mm3                    ; mm2 = 1s if either was zero
+        pandn   mm2, mm6                    ; mask delta with zeros check
+        movq    mm3, mm1                    ; sam_AB for the next sample
+        pxor    mm5, mm0
+        paddw   mm5, mm2                    ; and add to weight_AB
+        pxor    mm5, mm0
+        cmp     edi, esi                    ; compare bptr and eptr to see if we're done
+        jb      term_1_loop
+        jmp     default_term_exit
+
+;
+; Term 2 is like term 1, with the previous sample kept in mm7 too (it becomes the correlation
+; sample one sample later). That uses the register that holds the rounding constant, so during
+; this loop the constant is kept in 8 bytes of stack instead (allocated here, freed after the loop).
+;
+
+term_2_entry:
+        mov     eax, 512
+        movd    mm7, eax
+        punpckldq mm7, mm7
+        sub     esp, 8
+        movq    [esp], mm7                  ; [esp] = round (512)
+        mov     edx, [ebp+8]                ; edx = *dpp
+        mov     eax, [edx+4]
+        movd    mm6, eax
+        punpckldq mm6, mm6                  ; mm6 = delta (0-7)
+        mov     eax, 0FFFFh                 ; mask high weights to zero for PMADDWD
+        movd    mm5, eax
+        punpckldq mm5, mm5                  ; mm5 = weight mask 0x0000FFFF0000FFFF
+        pand    mm5, [edx+8]                ; mm5 = weight_AB masked to 16 bits
+        pxor    mm4, mm4                    ; mm4 = zero (for pcmpeqd)
+        movq    mm3, [edi-16]               ; mm3 = sam_AB (second previous sample)
+        movq    mm7, [edi-8]                ; mm7 = previous sample
+        jmp     term_2_loop
+
+        align  64
+term_2_loop:
+        movq    mm1, mm3
+        movq    mm0, mm3
+        paddd   mm1, mm1
+        psrld   mm0, 15
+        psrlw   mm1, 1
+        pmaddwd mm0, mm5
+        pmaddwd mm1, mm5
+        movq    mm2, [edi]                  ; mm2 = left_right
+        pslld   mm0, 5
+        paddd   mm1, [esp]                  ; add 512 for rounding
+        psrad   mm1, 10
+        paddd   mm0, mm2
+        paddd   mm1, mm0                    ; mm1 = result
+        movq    [edi], mm1                  ; store result
+        movq    mm0, mm3
+        pxor    mm0, mm2
+        psrad   mm0, 31                     ; mm0 = sign (sam_AB ^ left_right)
+        add     edi, 8
+        pcmpeqd mm2, mm4                    ; mm2 = 1s if left_right was zero
+        pcmpeqd mm3, mm4                    ; mm3 = 1s if sam_AB was zero
+        por     mm2, mm3                    ; mm2 = 1s if either was zero
+        pandn   mm2, mm6                    ; mask delta with zeros check
+        movq    mm3, mm7                    ; previous becomes sam_AB for the next sample
+        movq    mm7, mm1                    ; and the result becomes previous
+        pxor    mm5, mm0
+        paddw   mm5, mm2                    ; and add to weight_AB
+        pxor    mm5, mm0
+        cmp     edi, esi                    ; compare bptr and eptr to see if we're done
+        jb      term_2_loop
+        add     esp, 8
+        jmp     default_term_exit
+
         align  64
 default_term_loop:
         movq    mm3, [edi+ebx]              ; mm3 = sam_AB
@@ -150,6 +268,7 @@ default_term_loop:
         cmp     edi, esi                    ; compare bptr and eptr to see if we're done
         jb      default_term_loop
 
+default_term_exit:
         pslld   mm5, 16                     ; sign-extend 16-bit weights back to dwords
         psrad   mm5, 16
         mov     eax, [ebp+8]                ; point to dpp
@@ -700,6 +819,10 @@ _unpack_decorr_mono_pass_cont_x86:
         je      mono_17_entry
         cmp     eax, 18
         je      mono_18_entry
+        cmp     eax, 1
+        je      mono_1_entry
+        cmp     eax, 2
+        je      mono_2_entry
 
 ;
 ; registers during default term processing loop:
@@ -738,6 +861,132 @@ mono_18_entry:
         mov     ecx, [edx+8]                ; ecx = weight_A
         mov     ebp, [edi-4]
         jmp     mono_18_loop
+
+;
+; Terms 1 and 2: the default loops with the previous results kept in registers instead of being
+; read back from the buffer right after they were stored (a store forwarding delay in the loop's
+; dependency chain). As in the default loops, once the 32-bit multiply overflows the long loop
+; does the rest.
+;
+; term 1:  eax = previous sample (the decorrelation sample) at the top of the loop, ebx = copy
+; term 2:  ebp = second previous sample (the decorrelation sample), ebx = previous sample
+;          (ebp is restored at the end)
+;
+
+mono_1_entry:
+        mov     edx, [ebp+8]                ; edx = dpp*
+        mov     ecx, [edx+8]                ; ecx = weight
+        mov     eax, [edi-4]                ; eax = previous sample
+        jmp     mono_1_loop
+
+        align  64
+mono_1_loop:
+        mov     ebx, eax                    ; ebx = sam
+        imul    eax, ecx
+        mov     edx, [edi]
+        jo      mono_1_overflow
+        sar     eax, 10
+        adc     eax, edx                    ; eax = result (and next sam)
+        mov     [edi], eax
+        add     edi, 4
+        test    edx, edx
+        je      L102
+        test    ebx, ebx
+        je      L102
+        xor     edx, ebx
+        sar     edx, 31
+        xor     ecx, edx
+        add     ecx, [esp]
+        xor     ecx, edx
+L102:   cmp     edi, esi                    ; compare bptr and eptr to see if we're done
+        jb      mono_1_loop
+        jmp     default_mono_done
+
+mono_1_overflow:
+        mov     eax, ebx                    ; restore sam and continue with the long loop
+
+long_mono_1_loop:
+        mov     ebx, eax                    ; ebx = sam
+        imul    ecx
+        shl     edx, 22
+        shr     eax, 10
+        adc     eax, edx
+        mov     edx, [edi]
+        add     eax, edx                    ; eax = result (and next sam)
+        mov     [edi], eax
+        add     edi, 4
+        test    edx, edx
+        je      L103
+        test    ebx, ebx
+        je      L103
+        xor     edx, ebx
+        sar     edx, 31
+        xor     ecx, edx
+        add     ecx, [esp]
+        xor     ecx, edx
+L103:   cmp     edi, esi                    ; compare bptr and eptr to see if we're done
+        jb      long_mono_1_loop
+        jmp     default_mono_done
+
+mono_2_entry:
+        mov     edx, [ebp+8]                ; edx = dpp*
+        mov     ecx, [edx+8]                ; ecx = weight
+        mov     ebx, [edi-4]                ; ebx = previous sample
+        mov     ebp, [edi-8]                ; ebp = second previous sample
+        jmp     mono_2_loop
+
+        align  64
+mono_2_loop:
+        mov     eax, ebp
+        imul    eax, ecx
+        mov     edx, [edi]
+        jo      long_mono_2_loop
+        sar     eax, 10
+        adc     eax, edx
+        mov     [edi], eax
+        add     edi, 4
+        test    edx, edx
+        je      L104
+        test    ebp, ebp
+        je      L104
+        xor     edx, ebp
+        sar     edx, 31
+        xor     ecx, edx
+        add     ecx, [esp]
+        xor     ecx, edx
+L104:   mov     ebp, ebx                    ; previous becomes second previous
+        mov     ebx, eax                    ; result becomes previous
+        cmp     edi, esi                    ; compare bptr and eptr to see if we're done
+        jb      mono_2_loop
+        lea     ebp, [esp+16]               ; restore ebp (we've pushed 4 DWORDS)
+        jmp     default_mono_done
+
+        align  64
+long_mono_2_loop:
+        mov     eax, ebp
+        imul    ecx
+        shl     edx, 22
+        shr     eax, 10
+        adc     eax, edx
+        mov     edx, [edi]
+        add     eax, edx
+        mov     [edi], eax
+        add     edi, 4
+        test    edx, edx
+        je      L105
+        test    ebp, ebp
+        je      L105
+        xor     edx, ebp
+        sar     edx, 31
+        xor     ecx, edx
+        add     ecx, [esp]
+        xor     ecx, edx
+L105:   mov     ebp, ebx                    ; previous becomes second previous
+        mov     ebx, eax                    ; result becomes previous
+        cmp     edi, esi                    ; compare bptr and eptr to see if we're done
+        jb      long_mono_2_loop
+        lea     ebp, [esp+16]               ; restore ebp (we've pushed 4 DWORDS)
+        jmp     default_mono_done
 
         align  64
 default_mono_loop:

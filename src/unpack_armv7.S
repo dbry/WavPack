@@ -74,7 +74,9 @@ unpack_decorr_stereo_pass_cont_armv7:
         beq     term_18_loop
         cmp     r2, #2
         beq     term_2_loop
-        b       term_default_loop       @ else handle default (1-8, except 2)
+        cmp     r2, #1
+        beq     term_1_loop
+        b       term_default_loop       @ else handle default (3-8)
 
 minus_term:
         mov     r10, #1024              @ r10 = -1024 for weight clipping
@@ -301,6 +303,74 @@ S128:   strne   r3, [r1, #-4]
 
 S229:   cmp     r7, r1                  @ loop back if more samples to do
         bhi     term_2_loop
+        b       default_term_exit       @ this exit updates all dpp->samples
+
+/*
+ ******************************************************************************
+ * Loop to handle term = 1 condition
+ * (like term 2, the previous samples are kept in registers instead of being
+ * read back from the buffer right after they were stored)
+ *
+ * r0 = dpp->weight_B           r8 = previous left sample
+ * r1 = bptr                    r9 =
+ * r2 = current sample          r10 =
+ * r3 = previous right sample   r11 = 512 (for rounding)
+ * r4 = dpp->weight_A           ip = decorrelation value
+ * r5 = dpp                     sp =
+ * r6 = dpp->delta              lr =
+ * r7 = eptr                    pc =
+ *******************************************************************************
+ */
+
+term_1_loop:
+        mov     ip, r8                  @ get decorrelation value
+        ldr     r2, [r1], #4            @ get sample & update pointer
+        mov     r8, ip, lsl #11         @ check magnitude by shifting left then right
+        cmp     ip, r8, asr #11         @  and comparing, branch to 64-bit math if different
+        bne     S131
+        cmp     ip, #0
+        mla     r8, ip, r4, r11         @ mult decorr value by weight, round,
+        add     r8, r2, r8, asr #10     @  shift, and add to new sample
+        b       S132
+
+S131:   mov     r8, #0                  @ use 64-bit multiply to avoid overflow
+        smlal   r11, r8, r4, ip
+        add     r8, r2, r8, lsl #22
+        add     r8, r8, r11, lsr #10
+        mov     r11, #512
+
+S132:   strne   r8, [r1, #-4]           @ if change possible, store sample back
+        cmpne   r2, #0
+        beq     S231
+        teq     ip, r2                  @ update weight based on signs
+        submi   r4, r4, r6
+        addpl   r4, r4, r6
+
+S231:   mov     ip, r3                  @ do same thing for right channel
+        ldr     r2, [r1], #4
+        mov     r3, ip, lsl #11         @ check magnitude by shifting left then right
+        cmp     ip, r3, asr #11         @  and comparing, branch to 64-bit math if different
+        bne     S133
+        cmp     ip, #0
+        mla     r3, ip, r0, r11
+        add     r3, r2, r3, asr #10
+        b       S134
+
+S133:   mov     r3, #0
+        smlal   r11, r3, r0, ip
+        add     r3, r2, r3, lsl #22
+        add     r3, r3, r11, lsr #10
+        mov     r11, #512
+
+S134:   strne   r3, [r1, #-4]
+        cmpne   r2, #0
+        beq     S235
+        teq     ip, r2
+        submi   r0, r0, r6
+        addpl   r0, r0, r6
+
+S235:   cmp     r7, r1                  @ loop back if more samples to do
+        bhi     term_1_loop
         b       default_term_exit       @ this exit updates all dpp->samples
 
 /*
@@ -677,7 +747,9 @@ unpack_decorr_mono_pass_cont_armv7:
         beq     mono_term_18_loop
         cmp     r2, #2
         beq     mono_term_2_loop
-        b       mono_term_default_loop  @ else handle default (1-8, except 2)
+        cmp     r2, #1
+        beq     mono_term_1_loop
+        b       mono_term_default_loop  @ else handle default (3-8)
 
 /*
  ******************************************************************************
@@ -818,6 +890,51 @@ S918:   strne   r8, [r1, #-4]           @ if change possible, store sample back
 
 S029:   cmp     r7, r1                  @ loop back if more samples to do
         bhi     mono_term_2_loop
+        b       mono_default_term_exit  @ this exit updates all dpp->samples
+
+/*
+ ******************************************************************************
+ * Loop to handle term = 1 condition
+ * (like term 2, the previous sample is kept in a register instead of being
+ * read back from the buffer right after it was stored)
+ *
+ * r0 =                         r8 = previous sample
+ * r1 = bptr                    r9 =
+ * r2 = current sample          r10 =
+ * r3 =                         r11 = 512 (for rounding)
+ * r4 = dpp->weight_A           ip = decorrelation value
+ * r5 = dpp                     sp =
+ * r6 = dpp->delta              lr =
+ * r7 = eptr                    pc =
+ *******************************************************************************
+ */
+
+mono_term_1_loop:
+        mov     ip, r8                  @ get decorrelation value
+        ldr     r2, [r1], #4            @ get sample & update pointer
+        mov     r8, ip, lsl #11         @ check magnitude by shifting left then right
+        cmp     ip, r8, asr #11         @  and comparing, branch to 64-bit math if different
+        bne     S937
+        cmp     ip, #0
+        mla     r8, ip, r4, r11         @ mult decorr value by weight, round,
+        add     r8, r2, r8, asr #10     @  shift, and add to new sample
+        b       S938
+
+S937:   mov     r8, #0
+        smlal   r11, r8, r4, ip
+        add     r8, r2, r8, lsl #22
+        add     r8, r8, r11, lsr #10
+        mov     r11, #512
+
+S938:   strne   r8, [r1, #-4]           @ if change possible, store sample back
+        cmpne   r2, #0
+        beq     S039
+        teq     ip, r2                  @ update weight based on signs
+        submi   r4, r4, r6
+        addpl   r4, r4, r6
+
+S039:   cmp     r7, r1                  @ loop back if more samples to do
+        bhi     mono_term_1_loop
         b       mono_default_term_exit  @ this exit updates all dpp->samples
 
 /*
