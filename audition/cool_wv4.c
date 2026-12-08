@@ -857,6 +857,9 @@ DWORD PASCAL ReadFilterInput (HANDLE hInput, BYTE *lpbData, long lBytes)
             int samples_to_read = lBytes / 4 / num_channels, samples_read, samples_decimated, scount;
             unsigned char *dsd_buffer_offset = in->dsd_buffer + in->dsd_buffer_samples * num_channels;
 
+            if (!samples_to_read)   // we're done if there's not enough room for a whole sample frame
+                break;
+
             if (samples_to_read + in->dsd_buffer_samples > in->dsd_buffer_size)
                 samples_to_read = in->dsd_buffer_size - in->dsd_buffer_samples;
 
