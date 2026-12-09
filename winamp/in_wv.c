@@ -1891,6 +1891,7 @@ int WavPack_GetAlbumArt(const wchar_t *filename, const wchar_t *type, void **bit
             sprintf (error, "WavPack_GetAlbumArt (\"%s\", %lu) success!\n", wide2char (*mime_type), (unsigned long) *len);
             debug_write (error);
 #endif
+            break;      // make sure we stop scanning once we got our image
         }
 
     if (retval)
