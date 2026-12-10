@@ -1087,14 +1087,14 @@ int main (int argc, char **argv)
             }
 
             if (file) {
+                int64_t filesize = DoGetFileSize (file);
                 uint32_t bcount;
-
-                tag_items [i].vsize = (int) DoGetFileSize (file);
 
                 if (filespec_ext (fn))
                     tag_items [i].ext = strdup (filespec_ext (fn));
 
-                if (tag_items [i].vsize < 1048576 * (allow_huge_tags ? 16 : 1)) {
+                if (filesize < 1048576 * (allow_huge_tags ? 16 : 1)) {
+                    tag_items [i].vsize = (int) filesize;
                     new_value = malloc (tag_items [i].vsize + 2);
                     memset (new_value, 0, tag_items [i].vsize + 2);
 
@@ -1225,14 +1225,14 @@ int main (int argc, char **argv)
                     c = *cp++;
 
                 if (c) {
-                    char *fname = malloc (PATH_MAX);
+                    char *fname = malloc (PATH_MAX+1);
                     int ci = 0;
 
                     do
                         fname [ci++] = c;
                     while ((c = *cp++) != '\n' && c != '\r' && c && ci < PATH_MAX);
 
-                    fname [ci++] = '\0';
+                    fname [ci] = '\0';
                     matches = realloc (matches, ++num_files * sizeof (*matches));
 
                     for (di = num_files - 1; di > file_index + 1; di--)

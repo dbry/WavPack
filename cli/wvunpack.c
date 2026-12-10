@@ -785,14 +785,14 @@ int main(int argc, char **argv)
                     c = *cp++;
 
                 if (c) {
-                    char *fname = malloc (PATH_MAX);
+                    char *fname = malloc (PATH_MAX+1);
                     int ci = 0;
 
                     do
                         fname [ci++] = c;
                     while ((c = *cp++) != '\n' && c != '\r' && c && ci < PATH_MAX);
 
-                    fname [ci++] = '\0';
+                    fname [ci] = '\0';
                     matches = realloc (matches, ++num_files * sizeof (*matches));
 
                     for (di = num_files - 1; di > file_index + 1; di--)
@@ -2164,7 +2164,7 @@ static int unpack_audio (WavpackContext *wpc, FILE *outfile, int qmode, unsigned
 
         if (!output_buffer) {
             error_line ("can't allocate buffer for decoding!");
-            WavpackCloseFile (wpc);
+            DoTruncateFile (outfile);
             return WAVPACK_HARD_ERROR;
         }
     }
@@ -2315,7 +2315,7 @@ static int unpack_dsd_audio (WavpackContext *wpc, FILE *outfile, int qmode, unsi
 
     if (!output_buffer) {
         error_line ("can't allocate buffer for decoding!");
-        WavpackCloseFile (wpc);
+        if (outfile) DoTruncateFile (outfile);
         return WAVPACK_HARD_ERROR;
     }
 
@@ -3031,7 +3031,7 @@ static void dump_summary (WavpackContext *wpc, char *name, FILE *dst)
             value_len = dump_tag_item_to_file (wpc, item, NULL, fname);
             fprintf (dst, "%s:%s", item, strlen (item) < strlen (spaces) ? spaces + strlen (item) : " ");
 
-            if (filespec_ext (fname))
+            if (value_len && filespec_ext (fname))
                 fprintf (dst, "%d-byte binary item (%s)\n", value_len, filespec_ext (fname)+1);
             else
                 fprintf (dst, "%d-byte binary item\n", value_len);
@@ -3244,7 +3244,7 @@ static int dump_tag_item_to_file (WavpackContext *wpc, const char *tag_item, FIL
                         // path prefix using either separator (filespec_name() only removes
                         // the native one) so the file can't be written outside the target
                         for (cp = value; *cp; ++cp)
-                            if (*cp == '\\' || *cp == '/')
+                            if (*cp == '\\' || *cp == '/' || *cp == ':')
                                 sanitized_tag_value = cp + 1;
 
                         if (strlen (sanitized_tag_value) < 256)

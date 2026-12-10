@@ -335,14 +335,14 @@ int main(int argc, char **argv)
                     c = *cp++;
 
                 if (c) {
-                    char *fname = malloc (PATH_MAX);
+                    char *fname = malloc (PATH_MAX+1);
                     int ci = 0;
 
                     do
                         fname [ci++] = c;
                     while ((c = *cp++) != '\n' && c != '\r' && c && ci < PATH_MAX);
 
-                    fname [ci++] = '\0';
+                    fname [ci] = '\0';
                     matches = realloc (matches, ++num_files * sizeof (*matches));
 
                     for (di = num_files - 1; di > file_index + 1; di--)
@@ -784,7 +784,7 @@ static int analyze_file (char *infilename, uint32_t *histogram, float *peak)
 static int update_file (char *infilename, float track_gain, float track_peak, float album_gain, float album_peak)
 {
     int write_tag = FALSE;
-    char error [80], value [20];
+    char error [80], value [64];
     WavpackContext *wpc;
 
     // use library to open WavPack file
@@ -856,16 +856,16 @@ static int update_file (char *infilename, float track_gain, float track_peak, fl
             error_line ("warning: ID3v1 tag converted to APEv2");
         }
 
-        sprintf (value, "%+.2f dB", track_gain);
+        snprintf (value, sizeof (value), "%+.2f dB", track_gain);
         WavpackAppendTagItem (wpc, "replaygain_track_gain", value, (int) strlen (value));
 
-        sprintf (value, "%.6f", track_peak);
+        snprintf (value, sizeof (value), "%.6f", track_peak);
         WavpackAppendTagItem (wpc, "replaygain_track_peak", value, (int) strlen (value));
 
         if (album_mode) {
-            sprintf (value, "%+.2f dB", album_gain);
+            snprintf (value, sizeof (value), "%+.2f dB", album_gain);
             WavpackAppendTagItem (wpc, "replaygain_album_gain", value, (int) strlen (value));
-            sprintf (value, "%.6f", album_peak);
+            snprintf (value, sizeof (value), "%.6f", album_peak);
             WavpackAppendTagItem (wpc, "replaygain_album_peak", value, (int) strlen (value));
         }
 

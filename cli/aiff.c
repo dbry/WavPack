@@ -317,7 +317,7 @@ int ParseAiffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpack
                     total_samples = (data_chunk_size + sizeof (sound_chunk)) / bytes_per_frame;
 
                     if (total_samples != common_chunk.numSampleFrames) {
-                        error_line ("%s is not a valid .AIF%c file!", infilename);
+                        error_line ("%s is not a valid .AIF%c file!", infilename, aiff_chunk_header.formType [3]);
                         return WAVPACK_SOFT_ERROR;
                     }
                     else

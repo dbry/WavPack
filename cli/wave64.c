@@ -192,6 +192,8 @@ int ParseWave64HeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpa
                         config->float_norm_exp = 127 + 23;
                     else if (WaveHeader.BitsPerSample == 32)
                         config->float_norm_exp = 127 + 15;
+
+                    config->bits_per_sample = 32;   // make sure this is correct in Adobe modes
             }
 
             if (debug_logging_mode) {
