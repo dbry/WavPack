@@ -531,7 +531,7 @@ static int write_tag_reader (WavpackContext *wpc)
 
         while (nullcnt--)
             if (!(result = wpc->reader->write_bytes (wpc->wv_in, &zero, 1)))
-                break;;
+                break;
     }
 
     if (result && tag_size) {

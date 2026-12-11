@@ -1234,14 +1234,14 @@ static int seek_eof_information (WavpackContext *wpc, int64_t *final_index, int 
                 bcount -= 2;
             }
 
-            meta_size = (meta_id & ID_ODD_SIZE) ? meta_bc - 1 : meta_bc;
-            meta_id &= ID_UNIQUE;
-
             // if the metadata seems to go beyond end of the block (which means something's corrupt),
             // truncate the metadata rather than walk off the end of the block
 
             if (meta_bc > bcount)
                 meta_bc = bcount;
+
+            meta_size = (meta_id & ID_ODD_SIZE) ? meta_bc - 1 : meta_bc;
+            meta_id &= ID_UNIQUE;
 
             if (get_wrapper && (meta_id == ID_RIFF_TRAILER || (alt_types && meta_id == ID_ALT_TRAILER)) && meta_bc) {
                 wpc->wrapper_data = (unsigned char *)realloc (wpc->wrapper_data, wpc->wrapper_bytes + meta_bc);

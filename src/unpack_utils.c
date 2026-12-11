@@ -118,8 +118,14 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
     int32_t *bptr = buffer;
 
 #ifdef ENABLE_DSD
-    if (!wpc->stream3 && (wpc->streams [0]->wphdr.flags & DSD_FLAG))
-        memset (buffer, 0x55, (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples * sizeof (int32_t));
+    if (!wpc->stream3 && (wpc->streams [0]->wphdr.flags & DSD_FLAG)) {
+        uint32_t fill_count = (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples;
+
+        while (fill_count--)
+            *bptr++ = 0x55;     // DSD silence is one byte per int32
+
+        bptr = buffer;
+    }
     else
 #endif
     memset (buffer, 0, (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples * sizeof (int32_t));
