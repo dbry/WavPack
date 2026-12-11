@@ -203,6 +203,8 @@ int WavpackSeekSample64 (WavpackContext *wpc, int64_t sample)
                 memcpy (wps->blockbuff, &wps->wphdr, 32);
             }
 
+            SET_BLOCK_INDEX (wps->wphdr, GET_BLOCK_INDEX (wps->wphdr) - wpc->initial_index);
+            memcpy (wps->blockbuff, &wps->wphdr, sizeof (WavpackHeader));
             wps->init_done = FALSE;
 
             if (wpc->wvc_flag && !read_wvc_block (wpc, stream_index)) {
