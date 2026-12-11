@@ -117,6 +117,9 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
     uint32_t bcount, samples_unpacked = 0, samples_to_unpack;
     int32_t *bptr = buffer;
 
+    if (wpc->seek_failure)
+        return 0;
+
 #ifdef ENABLE_DSD
     if (!wpc->stream3 && (wpc->streams [0]->wphdr.flags & DSD_FLAG)) {
         uint32_t fill_count = (wpc->reduced_channels ? wpc->reduced_channels : num_channels) * samples;

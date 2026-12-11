@@ -139,7 +139,7 @@ int WavpackGetQualifyMode (WavpackContext *wpc)
 
 char *WavpackGetErrorMessage (WavpackContext *wpc)
 {
-    return wpc->error_message;
+    return wpc->seek_failure ? "failure seeking to requested position!" : wpc->error_message;
 }
 
 // Get total number of samples contained in the WavPack file, or -1 if unknown
@@ -164,6 +164,9 @@ uint32_t WavpackGetSampleIndex (WavpackContext *wpc)
 int64_t WavpackGetSampleIndex64 (WavpackContext *wpc)
 {
     if (wpc) {
+        if (wpc->seek_failure)
+            return -1;
+
 #ifdef ENABLE_LEGACY
         if (wpc->stream3)
             return get_sample_index3 (wpc);
@@ -198,7 +201,7 @@ int WavpackLossyBlocks (WavpackContext *wpc)
 
 double WavpackGetProgress (WavpackContext *wpc)
 {
-    if (wpc && wpc->total_samples != -1 && wpc->total_samples != 0)
+    if (wpc && !wpc->seek_failure && wpc->total_samples != -1 && wpc->total_samples != 0)
         return (double) WavpackGetSampleIndex64 (wpc) / wpc->total_samples;
     else
         return -1.0;
@@ -224,7 +227,7 @@ static int64_t actual_total_samples (WavpackContext *wpc)
 {
     int64_t total_samples = wpc->total_samples;
 
-    if (wpc->wv_out && wpc->streams && wpc->streams [0] && wpc->streams [0]->sample_index)
+    if (wpc->wv_out && !wpc->seek_failure && wpc->streams && wpc->streams [0] && wpc->streams [0]->sample_index)
         total_samples = wpc->streams [0]->sample_index;
 
     return total_samples;
@@ -237,7 +240,7 @@ static int64_t actual_total_samples (WavpackContext *wpc)
 
 double WavpackGetRatio (WavpackContext *wpc)
 {
-    if (wpc && actual_total_samples (wpc) != -1 && wpc->filelen) {
+    if (wpc && !wpc->seek_failure && actual_total_samples (wpc) != -1 && wpc->filelen) {
         double output_size = (double) actual_total_samples (wpc) * wpc->config.num_channels *
             wpc->config.bytes_per_sample;
         double input_size = (double) wpc->filelen + wpc->file2len;
@@ -276,7 +279,7 @@ double WavpackGetInstantBitrate (WavpackContext *wpc)
     if (wpc && wpc->stream3)
         return WavpackGetAverageBitrate (wpc, TRUE);
 
-    if (wpc && wpc->streams && wpc->streams [0] && wpc->streams [0]->wphdr.block_samples && WavpackGetSampleRate (wpc)) {
+    if (wpc && !wpc->seek_failure && wpc->streams && wpc->streams [0] && wpc->streams [0]->wphdr.block_samples && WavpackGetSampleRate (wpc)) {
         double output_time = (double) wpc->streams [0]->wphdr.block_samples / WavpackGetSampleRate (wpc);
         double input_size = 0;
         int si;

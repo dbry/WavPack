@@ -932,7 +932,7 @@ uint32_t bs_close_read (Bitstream *bs)
 
 void WavpackSeekTrailingWrapper (WavpackContext *wpc)
 {
-    if ((wpc->open_flags & OPEN_WRAPPER) &&
+    if (!wpc->seek_failure && (wpc->open_flags & OPEN_WRAPPER) &&
         wpc->reader->can_seek (wpc->wv_in) && !wpc->stream3)
             seek_eof_information (wpc, NULL, TRUE);
 }
@@ -944,7 +944,7 @@ void WavpackSeekTrailingWrapper (WavpackContext *wpc)
 int WavpackGetMD5Sum (WavpackContext *wpc, unsigned char data [16])
 {
     if (wpc->config.flags & CONFIG_MD5_CHECKSUM) {
-        if (!wpc->config.md5_read && wpc->reader->can_seek (wpc->wv_in))
+        if (!wpc->config.md5_read && wpc->reader->can_seek (wpc->wv_in) && !wpc->seek_failure)
             seek_eof_information (wpc, NULL, FALSE);
 
         if (wpc->config.md5_read) {
