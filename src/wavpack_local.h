@@ -1,7 +1,7 @@
 ////////////////////////////////////////////////////////////////////////////
 //                           **** WAVPACK ****                            //
 //                  Hybrid Lossless Wavefile Compressor                   //
-//                Copyright (c) 1998 - 2024 David Bryant.                 //
+//                Copyright (c) 1998 - 2026 David Bryant.                 //
 //                          All Rights Reserved.                          //
 //      Distributed under the BSD Software License (see license.txt)      //
 ////////////////////////////////////////////////////////////////////////////
@@ -578,6 +578,7 @@ int32_t FASTCALL send_word (WavpackStream *wps, int32_t value, int chan);
 void send_words_lossless (WavpackStream *wps, int32_t *buffer, int32_t nsamples);
 int32_t FASTCALL get_word (WavpackStream *wps, int chan, int32_t *correction);
 int32_t get_words_lossless (WavpackStream *wps, int32_t *buffer, int32_t nsamples);
+int32_t get_words_lossy (WavpackStream *wps, int32_t *buffer, int32_t nsamples);
 void flush_word (WavpackStream *wps);
 int32_t nosend_word (WavpackStream *wps, int32_t value, int chan);
 void scan_word (WavpackStream *wps, int32_t *samples, uint32_t num_samples, int dir);
@@ -590,6 +591,110 @@ extern const char nbits_table [256];
 int wp_log2s (int32_t value);
 int32_t wp_exp2s (int log);
 int FASTCALL wp_log2 (uint32_t avalue);
+
+// Inline versions of wp_log2 (), wp_exp2s () and update_error_limit () (entropy_utils.c), for the
+// per-sample code in read_words.c (the functions themselves just call these). wp_log2 () finds
+// the number of significant bits with count_bits (), which is a single instruction on most
+// targets. The maximum value allowed for wp_log2 () is about 0xff800000 and returns 8447.
+
+extern const unsigned char log2_table [256], exp2_table [256];
+
+#if defined(_MSC_VER)
+#define ALWAYS_INLINE static __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define ALWAYS_INLINE static __inline __attribute__((always_inline))
+#else
+#define ALWAYS_INLINE static __inline
+#endif
+
+ALWAYS_INLINE int wp_log2_inline (uint32_t avalue)
+{
+    int dbits;
+
+    avalue += avalue >> 9;
+    dbits = count_bits (avalue);
+
+    if (dbits <= 9)
+        return (dbits << 8) + log2_table [(avalue << (9 - dbits)) & 0xff];
+    else
+        return (dbits << 8) + log2_table [(avalue >> (dbits - 9)) & 0xff];
+}
+
+ALWAYS_INLINE int32_t wp_exp2s_inline (int log)
+{
+    uint32_t value, neg = log < 0;
+
+    if (neg)
+        log = -log;
+
+    value = exp2_table [log & 0xff] | 0x100;
+
+    if ((log >>= 8) <= 9)
+        value >>= 9 - log;
+    else
+        value <<= (log - 9) & 0x1f;
+
+    return neg ? ~(value - 1) : value;
+}
+
+// c points to the entropy_data of channel 0 (and channel 1, for stereo)
+
+ALWAYS_INLINE void update_error_limit_inline (WavpackStream *wps, struct entropy_data *c)
+{
+    int bitrate_0 = (wps->w.bitrate_acc [0] += wps->w.bitrate_delta [0]) >> 16;
+
+    if (wps->wphdr.flags & MONO_DATA) {
+        if (wps->wphdr.flags & HYBRID_BITRATE) {
+            int slow_log_0 = (c [0].slow_level + SLO) >> SLS;
+
+            if (slow_log_0 - bitrate_0 > -0x100)
+                c [0].error_limit = wp_exp2s_inline (slow_log_0 - bitrate_0 + 0x100);
+            else
+                c [0].error_limit = 0;
+        }
+        else
+            c [0].error_limit = wp_exp2s_inline (bitrate_0);
+    }
+    else {
+        int bitrate_1 = (wps->w.bitrate_acc [1] += wps->w.bitrate_delta [1]) >> 16;
+
+        if (wps->wphdr.flags & HYBRID_BITRATE) {
+            int slow_log_0 = (c [0].slow_level + SLO) >> SLS;
+            int slow_log_1 = (c [1].slow_level + SLO) >> SLS;
+
+            if (wps->wphdr.flags & HYBRID_BALANCE) {
+                int balance = (slow_log_1 - slow_log_0 + bitrate_1 + 1) >> 1;
+
+                if (balance > bitrate_0) {
+                    bitrate_1 = bitrate_0 * 2;
+                    bitrate_0 = 0;
+                }
+                else if (-balance > bitrate_0) {
+                    bitrate_0 = bitrate_0 * 2;
+                    bitrate_1 = 0;
+                }
+                else {
+                    bitrate_1 = bitrate_0 + balance;
+                    bitrate_0 = bitrate_0 - balance;
+                }
+            }
+
+            if (slow_log_0 - bitrate_0 > -0x100)
+                c [0].error_limit = wp_exp2s_inline (slow_log_0 - bitrate_0 + 0x100);
+            else
+                c [0].error_limit = 0;
+
+            if (slow_log_1 - bitrate_1 > -0x100)
+                c [1].error_limit = wp_exp2s_inline (slow_log_1 - bitrate_1 + 0x100);
+            else
+                c [1].error_limit = 0;
+        }
+        else {
+            c [0].error_limit = wp_exp2s_inline (bitrate_0);
+            c [1].error_limit = wp_exp2s_inline (bitrate_1);
+        }
+    }
+}
 
 #ifdef OPT_ASM_X86
 #define LOG2BUFFER log2buffer_x86

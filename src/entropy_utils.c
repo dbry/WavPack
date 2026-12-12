@@ -1,7 +1,7 @@
 ////////////////////////////////////////////////////////////////////////////
 //                           **** WAVPACK ****                            //
 //                  Hybrid Lossless Wavefile Compressor                   //
-//              Copyright (c) 1998 - 2013 Conifer Software.               //
+//                Copyright (c) 1998 - 2026 David Bryant.                 //
 //                          All Rights Reserved.                          //
 //      Distributed under the BSD Software License (see license.txt)      //
 ////////////////////////////////////////////////////////////////////////////
@@ -64,7 +64,7 @@ const char nbits_table [] = {
     8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8      // 240 - 255
 };
 
-static const unsigned char log2_table [] = {
+const unsigned char log2_table [] = {
     0x00, 0x01, 0x03, 0x04, 0x06, 0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x10, 0x11, 0x12, 0x14, 0x15,
     0x16, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x20, 0x21, 0x22, 0x24, 0x25, 0x26, 0x28, 0x29, 0x2a,
     0x2c, 0x2d, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x34, 0x36, 0x37, 0x38, 0x39, 0x3b, 0x3c, 0x3d, 0x3e,
@@ -83,7 +83,7 @@ static const unsigned char log2_table [] = {
     0xf4, 0xf5, 0xf6, 0xf7, 0xf7, 0xf8, 0xf9, 0xf9, 0xfa, 0xfb, 0xfc, 0xfc, 0xfd, 0xfe, 0xff, 0xff
 };
 
-static const unsigned char exp2_table [] = {
+const unsigned char exp2_table [] = {
     0x00, 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x05, 0x06, 0x06, 0x07, 0x08, 0x08, 0x09, 0x0a, 0x0b,
     0x0b, 0x0c, 0x0d, 0x0e, 0x0e, 0x0f, 0x10, 0x10, 0x11, 0x12, 0x13, 0x13, 0x14, 0x15, 0x16, 0x16,
     0x17, 0x18, 0x19, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1d, 0x1e, 0x1f, 0x20, 0x20, 0x21, 0x22, 0x23,
@@ -191,59 +191,7 @@ int read_hybrid_profile (WavpackStream *wps, WavpackMetadata *wpmd)
 
 void update_error_limit (WavpackStream *wps)
 {
-    int bitrate_0 = (wps->w.bitrate_acc [0] += wps->w.bitrate_delta [0]) >> 16;
-
-    if (wps->wphdr.flags & MONO_DATA) {
-        if (wps->wphdr.flags & HYBRID_BITRATE) {
-            int slow_log_0 = (wps->w.c [0].slow_level + SLO) >> SLS;
-
-            if (slow_log_0 - bitrate_0 > -0x100)
-                wps->w.c [0].error_limit = wp_exp2s (slow_log_0 - bitrate_0 + 0x100);
-            else
-                wps->w.c [0].error_limit = 0;
-        }
-        else
-            wps->w.c [0].error_limit = wp_exp2s (bitrate_0);
-    }
-    else {
-        int bitrate_1 = (wps->w.bitrate_acc [1] += wps->w.bitrate_delta [1]) >> 16;
-
-        if (wps->wphdr.flags & HYBRID_BITRATE) {
-            int slow_log_0 = (wps->w.c [0].slow_level + SLO) >> SLS;
-            int slow_log_1 = (wps->w.c [1].slow_level + SLO) >> SLS;
-
-            if (wps->wphdr.flags & HYBRID_BALANCE) {
-                int balance = (slow_log_1 - slow_log_0 + bitrate_1 + 1) >> 1;
-
-                if (balance > bitrate_0) {
-                    bitrate_1 = bitrate_0 * 2;
-                    bitrate_0 = 0;
-                }
-                else if (-balance > bitrate_0) {
-                    bitrate_0 = bitrate_0 * 2;
-                    bitrate_1 = 0;
-                }
-                else {
-                    bitrate_1 = bitrate_0 + balance;
-                    bitrate_0 = bitrate_0 - balance;
-                }
-            }
-
-            if (slow_log_0 - bitrate_0 > -0x100)
-                wps->w.c [0].error_limit = wp_exp2s (slow_log_0 - bitrate_0 + 0x100);
-            else
-                wps->w.c [0].error_limit = 0;
-
-            if (slow_log_1 - bitrate_1 > -0x100)
-                wps->w.c [1].error_limit = wp_exp2s (slow_log_1 - bitrate_1 + 0x100);
-            else
-                wps->w.c [1].error_limit = 0;
-        }
-        else {
-            wps->w.c [0].error_limit = wp_exp2s (bitrate_0);
-            wps->w.c [1].error_limit = wp_exp2s (bitrate_1);
-        }
-    }
+    update_error_limit_inline (wps, wps->w.c);
 }
 
 // The concept of a base 2 logarithm is used in many parts of WavPack. It is
@@ -263,22 +211,7 @@ void update_error_limit (WavpackStream *wps)
 
 int FASTCALL wp_log2 (uint32_t avalue)
 {
-    int dbits;
-
-    if ((avalue += avalue >> 9) < (1 << 8)) {
-        dbits = nbits_table [avalue];
-        return (dbits << 8) + log2_table [(avalue << (9 - dbits)) & 0xff];
-    }
-    else {
-        if (avalue < (1L << 16))
-            dbits = nbits_table [avalue >> 8] + 8;
-        else if (avalue < (1L << 24))
-            dbits = nbits_table [avalue >> 16] + 16;
-        else
-            dbits = nbits_table [avalue >> 24] + 24;
-
-        return (dbits << 8) + log2_table [(avalue >> (dbits - 9)) & 0xff];
-    }
+    return wp_log2_inline (avalue);
 }
 
 // This function scans a buffer of longs and accumulates the total log2 value
@@ -337,17 +270,7 @@ int wp_log2s (int32_t value)
 
 int32_t wp_exp2s (int log)
 {
-    uint32_t value;
-
-    if (log < 0)
-        return ~((uint32_t) wp_exp2s (-log) - 1);
-
-    value = exp2_table [log & 0xff] | 0x100;
-
-    if ((log >>= 8) <= 9)
-        return value >> (9 - log);
-    else
-        return value << ((log - 9) & 0x1f);
+    return wp_exp2s_inline (log);
 }
 
 // These two functions convert internal weights (which are normally +/-1024)
