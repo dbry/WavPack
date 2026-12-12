@@ -1,7 +1,7 @@
 ////////////////////////////////////////////////////////////////////////////
-//                           **** DSDPACK ****                            //
-//         Lossless DSD (Direct Stream Digital) Audio Compressor          //
-//                Copyright (c) 2013 - 2024 David Bryant.                 //
+//                           **** WAVPACK ****                            //
+//                  Hybrid Lossless Wavefile Compressor                   //
+//                Copyright (c) 1998 - 2026 David Bryant.                 //
 //                          All Rights Reserved.                          //
 //      Distributed under the BSD Software License (see license.txt)      //
 ////////////////////////////////////////////////////////////////////////////
@@ -227,64 +227,91 @@ static int init_dsd_block_fast (WavpackStream *wps, WavpackMetadata *wpmd)
     return TRUE;
 }
 
+// The "fast" mode decoder. The first division per sample (the range divided by the total of the
+// current bin's probabilities) is replaced with a multiply by a reciprocal of the total, computed
+// for each bin at the start of the call. Because the totals fit in 16 bits, the product gives
+// either the exact quotient or one less, so a single correction makes it exact for any range:
+// with recip = floor ((2^32 - 1) / total), (range * recip) >> 32 is more than the true quotient
+// minus one, and the correction adds the one where needed. The second division (by mult, which
+// changes every sample) remains. The state is kept in local variables.
+
 static int decode_fast (WavpackStream *wps, int32_t *output, int sample_count)
 {
-    int total_samples = sample_count;
+    uint32_t low = wps->dsd.low, high = wps->dsd.high, value = wps->dsd.value, crc = wps->crc;
+    unsigned char *byteptr = wps->dsd.byteptr, *endptr = wps->dsd.endptr;
+    int p0 = wps->dsd.p0, p1 = wps->dsd.p1, stereo = !(wps->wphdr.flags & MONO_DATA), bi;
+    int32_t *eptr = output + (stereo ? sample_count * 2 : sample_count);
+    uint32_t recip [1 << MAX_HISTORY_BITS];
 
-    if (!(wps->wphdr.flags & MONO_DATA))
-        total_samples *= 2;
+    for (bi = 0; bi < wps->dsd.history_bins; ++bi)
+        recip [bi] = wps->dsd.summed_probabilities [bi] [255] ? 0xffffffff / wps->dsd.summed_probabilities [bi] [255] : 0;
 
-    while (total_samples--) {
-        unsigned int mult, index, code, i;
+    while (output < eptr) {
+        uint32_t total = wps->dsd.summed_probabilities [p0] [255], mult, index, code;
 
-        if (!wps->dsd.summed_probabilities [wps->dsd.p0] [255])
-            return 0;
+        if (!total)
+            goto error;
 
-        mult = (wps->dsd.high - wps->dsd.low) / wps->dsd.summed_probabilities [wps->dsd.p0] [255];
+        mult = (uint32_t) (((uint64_t) (high - low) * recip [p0]) >> 32);
+        mult += (high - low) - mult * total >= total;
 
         if (!mult) {
-            if (wps->dsd.endptr - wps->dsd.byteptr >= 4)
-                for (i = 4; i--;)
-                    wps->dsd.value = (wps->dsd.value << 8) | *wps->dsd.byteptr++;
-            else
-                return 0;
+            int i;
 
-            wps->dsd.low = 0;
-            wps->dsd.high = 0xffffffff;
-            mult = wps->dsd.high / wps->dsd.summed_probabilities [wps->dsd.p0] [255];
+            if (endptr - byteptr < 4)
+                goto error;
+
+            for (i = 4; i--;)
+                value = (value << 8) | *byteptr++;
+
+            low = 0;
+            high = 0xffffffff;
+            mult = high / total;
 
             if (!mult)
-                return 0;
+                goto error;
         }
 
-        index = (wps->dsd.value - wps->dsd.low) / mult;
+        index = (value - low) / mult;
 
-        if (index >= wps->dsd.summed_probabilities [wps->dsd.p0] [255])
-            return 0;
+        if (index >= total)
+            goto error;
 
-        if ((*output++ = code = wps->dsd.value_lookup [wps->dsd.p0] [index]) != 0)
-            wps->dsd.low += wps->dsd.summed_probabilities [wps->dsd.p0] [code-1] * mult;
+        if ((*output++ = code = wps->dsd.value_lookup [p0] [index]) != 0)
+            low += wps->dsd.summed_probabilities [p0] [code-1] * mult;
 
-        wps->dsd.high = wps->dsd.low + wps->dsd.probabilities [wps->dsd.p0] [code] * mult - 1;
-        wps->crc += (wps->crc << 1) + code;
+        high = low + wps->dsd.probabilities [p0] [code] * mult - 1;
+        crc += (crc << 1) + code;
 
-        if (wps->wphdr.flags & MONO_DATA)
-            wps->dsd.p0 = code & (wps->dsd.history_bins-1);
-        else {
-            wps->dsd.p0 = wps->dsd.p1;
-            wps->dsd.p1 = code & (wps->dsd.history_bins-1);
+        if (stereo) {
+            p0 = p1;
+            p1 = code & (wps->dsd.history_bins - 1);
         }
+        else
+            p0 = code & (wps->dsd.history_bins - 1);
 
-        while (DSD_BYTE_READY (wps->dsd.high, wps->dsd.low)) {
-            if (wps->dsd.byteptr >= wps->dsd.endptr)
-                return 0;
+        while (DSD_BYTE_READY (high, low)) {
+            if (byteptr >= endptr)
+                goto error;
 
-            wps->dsd.value = (wps->dsd.value << 8) | *wps->dsd.byteptr++;
-            wps->dsd.high = (wps->dsd.high << 8) | 0xff;
-            wps->dsd.low <<= 8;
+            value = (value << 8) | *byteptr++;
+            high = (high << 8) | 0xff;
+            low <<= 8;
         }
     }
 
+    if (0) {
+error:
+        sample_count = 0;
+    }
+
+    wps->dsd.low = low;
+    wps->dsd.high = high;
+    wps->dsd.value = value;
+    wps->dsd.byteptr = byteptr;
+    wps->dsd.p0 = p0;
+    wps->dsd.p1 = p1;
+    wps->crc = crc;
     return sample_count;
 }
 
@@ -370,104 +397,249 @@ static int init_dsd_block_high (WavpackStream *wps, WavpackMetadata *wpmd)
     return TRUE;
 }
 
-static int decode_high (WavpackStream *wps, int32_t *output, int sample_count)
+// The "high" mode decoder. All of the state is kept in local variables during decoding because the
+// compiler can't assume that the probability table updates (through pp) don't alias the copies in
+// the stream structure, which otherwise forces them through memory on every bit. Mono and stereo
+// are in separate functions so that the mono version doesn't have the right channel's state live
+// (which caused register spills, some of them on the critical path). Where SSE2 is available,
+// the stereo version updates the filters of both channels together (the decisions themselves
+// can't be done in parallel because both channels share the range decoder). A NEON version of
+// that was dropped: it was 21% faster than C on a Cortex-A53 in 32-bit mode, but 25% slower on a
+// Cortex-A76 in 32-bit mode and 0-9% slower on both in 64-bit mode.
+
+#define DSD_HIGH_LOCALS                                                                     \
+    unsigned char *byteptr = wps->dsd.byteptr, *endptr = wps->dsd.endptr;                   \
+    uint32_t low = wps->dsd.low, high = wps->dsd.high, value = wps->dsd.value;              \
+    uint32_t crc = wps->crc;                                                                \
+    int32_t *ptable = wps->dsd.ptable
+
+#define DSD_HIGH_SAVE do {                                                                  \
+    wps->dsd.byteptr = byteptr;                                                             \
+    wps->dsd.low = low;                                                                     \
+    wps->dsd.high = high;                                                                   \
+    wps->dsd.value = value;                                                                 \
+    wps->crc = crc;                                                                         \
+} while (0)
+
+#define DSD_LOAD_FILTERS(C,sp)                                                              \
+    int32_t C##value = (sp)->value, C##filter0 = (sp)->filter0, C##filter1 = (sp)->filter1, \
+        C##filter2 = (sp)->filter2, C##filter3 = (sp)->filter3, C##filter4 = (sp)->filter4, \
+        C##filter5 = (sp)->filter5, C##filter6 = (sp)->filter6, C##factor = (sp)->factor;   \
+    unsigned int C##byte = (sp)->byte
+
+#define DSD_STORE_FILTERS(C,sp) do {                                                        \
+    (sp)->value = C##value; (sp)->filter0 = C##filter0; (sp)->filter1 = C##filter1;         \
+    (sp)->filter2 = C##filter2; (sp)->filter3 = C##filter3; (sp)->filter4 = C##filter4;     \
+    (sp)->filter5 = C##filter5; (sp)->filter6 = C##filter6; (sp)->factor = C##factor;       \
+    (sp)->byte = C##byte;                                                                   \
+} while (0)
+
+// decode one bit for one channel (C is the prefix of the channel's local variables)
+
+#define DSD_HIGH_DECIDE(C) do {                                                             \
+    int32_t *pp = ptable + ((C##value >> (PRECISION - PRECISION_USE)) & PTABLE_MASK);       \
+    uint32_t split = low + ((high - low) >> 8) * (*pp >> 16);                               \
+                                                                                            \
+    if (value <= split) {                                                                   \
+        high = split;                                                                       \
+        *pp += (UP - *pp) >> DECAY;                                                         \
+        C##filter0 = -1;                                                                    \
+    }                                                                                       \
+    else {                                                                                  \
+        low = split + 1;                                                                    \
+        *pp += (DOWN - *pp) >> DECAY;                                                       \
+        C##filter0 = 0;                                                                     \
+    }                                                                                       \
+                                                                                            \
+    while (DSD_BYTE_READY (high, low)) {                                                    \
+        if (byteptr >= endptr)                                                              \
+            goto out_of_data;                                                               \
+                                                                                            \
+        value = (value << 8) | *byteptr++;                                                  \
+        high = (high << 8) | 0xff;                                                          \
+        low <<= 8;                                                                          \
+    }                                                                                       \
+                                                                                            \
+    C##byte = (C##byte << 1) | (C##filter0 & 1);                                            \
+} while (0)
+
+// update one channel's filters with the decoded bit (in C##filter0)
+
+#define DSD_HIGH_FILTERS(C) do {                                                            \
+    C##value += C##filter6 * 8;                                                             \
+    C##factor += (((C##value ^ C##filter0) >> 31) | 1) &                                    \
+        ((C##value ^ (C##value - (C##filter6 * 16))) >> 31);                                \
+    C##filter1 += ((C##filter0 & VALUE_ONE) - C##filter1) >> 6;                             \
+    C##filter2 += ((C##filter0 & VALUE_ONE) - C##filter2) >> 4;                             \
+    C##filter3 += (C##filter2 - C##filter3) >> 4;                                           \
+    C##filter4 += (C##filter3 - C##filter4) >> 4;                                           \
+    C##value = (C##filter4 - C##filter5) >> 4;                                              \
+    C##filter5 += C##value;                                                                 \
+    C##filter6 += (C##value - C##filter6) >> 3;                                             \
+    C##value = C##filter1 - C##filter5 + ((C##filter6 * C##factor) >> 2);                   \
+} while (0)
+
+#if defined(__GNUC__)
+__attribute__ ((noinline))
+#endif
+static int decode_high_mono (WavpackStream *wps, int32_t *output, int sample_count)
 {
-    int total_samples = sample_count, stereo = (wps->wphdr.flags & MONO_DATA) ? 0 : 1;
-    DSDfilters *sp = wps->dsd.filters;
+    int32_t *eptr = output + sample_count;
+    int result = sample_count;
+    DSD_HIGH_LOCALS;
+    DSD_LOAD_FILTERS (l_, wps->dsd.filters);
 
-    while (total_samples--) {
-        int bitcount = 8;
+    while (output < eptr) {
+        l_value = l_filter1 - l_filter5 + ((l_filter6 * l_factor) >> 2);
+        l_byte = 1;     // the marker bit reaches bit 8 after 8 bits, so it also counts them
 
-        sp [0].value = sp [0].filter1 - sp [0].filter5 + ((sp [0].filter6 * sp [0].factor) >> 2);
-
-        if (stereo)
-            sp [1].value = sp [1].filter1 - sp [1].filter5 + ((sp [1].filter6 * sp [1].factor) >> 2);
-
-        while (bitcount--) {
-            int32_t *pp = wps->dsd.ptable + ((sp [0].value >> (PRECISION - PRECISION_USE)) & PTABLE_MASK);
-            uint32_t split = wps->dsd.low + ((wps->dsd.high - wps->dsd.low) >> 8) * (*pp >> 16);
-
-            if (wps->dsd.value <= split) {
-                wps->dsd.high = split;
-                *pp += (UP - *pp) >> DECAY;
-                sp [0].filter0 = -1;
-            }
-            else {
-                wps->dsd.low = split + 1;
-                *pp += (DOWN - *pp) >> DECAY;
-                sp [0].filter0 = 0;
-            }
-
-            while (DSD_BYTE_READY (wps->dsd.high, wps->dsd.low)) {
-                if (wps->dsd.byteptr >= wps->dsd.endptr)
-                    return 0;
-
-                wps->dsd.value = (wps->dsd.value << 8) | *wps->dsd.byteptr++;
-                wps->dsd.high = (wps->dsd.high << 8) | 0xff;
-                wps->dsd.low <<= 8;
-            }
-
-            sp [0].value += sp [0].filter6 * 8;
-            sp [0].byte = (sp [0].byte << 1) | (sp [0].filter0 & 1);
-            sp [0].factor += (((sp [0].value ^ sp [0].filter0) >> 31) | 1) & ((sp [0].value ^ (sp [0].value - (sp [0].filter6 * 16))) >> 31);
-            sp [0].filter1 += ((sp [0].filter0 & VALUE_ONE) - sp [0].filter1) >> 6;
-            sp [0].filter2 += ((sp [0].filter0 & VALUE_ONE) - sp [0].filter2) >> 4;
-            sp [0].filter3 += (sp [0].filter2 - sp [0].filter3) >> 4;
-            sp [0].filter4 += (sp [0].filter3 - sp [0].filter4) >> 4;
-            sp [0].value = (sp [0].filter4 - sp [0].filter5) >> 4;
-            sp [0].filter5 += sp [0].value;
-            sp [0].filter6 += (sp [0].value - sp [0].filter6) >> 3;
-            sp [0].value = sp [0].filter1 - sp [0].filter5 + ((sp [0].filter6 * sp [0].factor) >> 2);
-
-            if (!stereo)
-                continue;
-
-            pp = wps->dsd.ptable + ((sp [1].value >> (PRECISION - PRECISION_USE)) & PTABLE_MASK);
-            split = wps->dsd.low + ((wps->dsd.high - wps->dsd.low) >> 8) * (*pp >> 16);
-
-            if (wps->dsd.value <= split) {
-                wps->dsd.high = split;
-                *pp += (UP - *pp) >> DECAY;
-                sp [1].filter0 = -1;
-            }
-            else {
-                wps->dsd.low = split + 1;
-                *pp += (DOWN - *pp) >> DECAY;
-                sp [1].filter0 = 0;
-            }
-
-            while (DSD_BYTE_READY (wps->dsd.high, wps->dsd.low)) {
-                if (wps->dsd.byteptr >= wps->dsd.endptr)
-                    return 0;
-
-                wps->dsd.value = (wps->dsd.value << 8) | *wps->dsd.byteptr++;
-                wps->dsd.high = (wps->dsd.high << 8) | 0xff;
-                wps->dsd.low <<= 8;
-            }
-
-            sp [1].value += sp [1].filter6 * 8;
-            sp [1].byte = (sp [1].byte << 1) | (sp [1].filter0 & 1);
-            sp [1].factor += (((sp [1].value ^ sp [1].filter0) >> 31) | 1) & ((sp [1].value ^ (sp [1].value - (sp [1].filter6 * 16))) >> 31);
-            sp [1].filter1 += ((sp [1].filter0 & VALUE_ONE) - sp [1].filter1) >> 6;
-            sp [1].filter2 += ((sp [1].filter0 & VALUE_ONE) - sp [1].filter2) >> 4;
-            sp [1].filter3 += (sp [1].filter2 - sp [1].filter3) >> 4;
-            sp [1].filter4 += (sp [1].filter3 - sp [1].filter4) >> 4;
-            sp [1].value = (sp [1].filter4 - sp [1].filter5) >> 4;
-            sp [1].filter5 += sp [1].value;
-            sp [1].filter6 += (sp [1].value - sp [1].filter6) >> 3;
-            sp [1].value = sp [1].filter1 - sp [1].filter5 + ((sp [1].filter6 * sp [1].factor) >> 2);
+        while (l_byte < 0x100) {
+            DSD_HIGH_DECIDE (l_);
+            DSD_HIGH_FILTERS (l_);
         }
 
-        wps->crc += (wps->crc << 1) + (*output++ = sp [0].byte & 0xff);
-        sp [0].factor -= (sp [0].factor + 512) >> 10;
-
-        if (stereo) {
-            wps->crc += (wps->crc << 1) + (*output++ = wps->dsd.filters [1].byte & 0xff);
-            wps->dsd.filters [1].factor -= (wps->dsd.filters [1].factor + 512) >> 10;
-        }
+        crc += (crc << 1) + (*output++ = l_byte & 0xff);
+        l_factor -= (l_factor + 512) >> 10;
     }
 
-    return sample_count;
+    if (0) {
+out_of_data:
+        result = 0;
+    }
+
+    DSD_HIGH_SAVE;
+    DSD_STORE_FILTERS (l_, wps->dsd.filters);
+    return result;
+}
+
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(DSD_NO_SIMD)     // DSD_NO_SIMD forces the plain C version
+#include <emmintrin.h>
+
+#if defined(__GNUC__)
+__attribute__ ((noinline))
+#endif
+static int decode_high_stereo (WavpackStream *wps, int32_t *output, int sample_count)
+{
+    int32_t *eptr = output + sample_count * 2, tmp [4];
+    int result = sample_count;
+    DSD_HIGH_LOCALS;
+    DSD_LOAD_FILTERS (l_, wps->dsd.filters);
+    DSD_LOAD_FILTERS (r_, wps->dsd.filters + 1);
+
+    // the filters of both channels are in SSE2 registers with the left channel in lane 0 and the
+    // right channel in lane 2 (so that one PMULUDQ gives both 32-bit products)
+
+    __m128i f1 = _mm_set_epi32 (0, r_filter1, 0, l_filter1), f2 = _mm_set_epi32 (0, r_filter2, 0, l_filter2);
+    __m128i f3 = _mm_set_epi32 (0, r_filter3, 0, l_filter3), f4 = _mm_set_epi32 (0, r_filter4, 0, l_filter4);
+    __m128i f5 = _mm_set_epi32 (0, r_filter5, 0, l_filter5), f6 = _mm_set_epi32 (0, r_filter6, 0, l_filter6);
+    __m128i fac = _mm_set_epi32 (0, r_factor, 0, l_factor), val;
+    __m128i one = _mm_set1_epi32 (1), v_one = _mm_set1_epi32 (VALUE_ONE), v_512 = _mm_set1_epi32 (512);
+
+    while (output < eptr) {
+        int bitcount = 8;
+
+        val = _mm_add_epi32 (_mm_sub_epi32 (f1, f5), _mm_srai_epi32 (_mm_mul_epu32 (f6, fac), 2));
+        l_value = _mm_cvtsi128_si32 (val);
+        r_value = _mm_cvtsi128_si32 (_mm_srli_si128 (val, 8));
+
+        while (bitcount--) {
+            __m128i f0, t1, t2;
+
+            DSD_HIGH_DECIDE (l_);
+            DSD_HIGH_DECIDE (r_);
+
+            f0 = _mm_unpacklo_epi64 (_mm_cvtsi32_si128 (l_filter0), _mm_cvtsi32_si128 (r_filter0));
+            val = _mm_add_epi32 (val, _mm_slli_epi32 (f6, 3));
+            t1 = _mm_or_si128 (_mm_srai_epi32 (_mm_xor_si128 (val, f0), 31), one);
+            t2 = _mm_srai_epi32 (_mm_xor_si128 (val, _mm_sub_epi32 (val, _mm_slli_epi32 (f6, 4))), 31);
+            fac = _mm_add_epi32 (fac, _mm_and_si128 (t1, t2));
+            f0 = _mm_and_si128 (f0, v_one);
+            f1 = _mm_add_epi32 (f1, _mm_srai_epi32 (_mm_sub_epi32 (f0, f1), 6));
+            f2 = _mm_add_epi32 (f2, _mm_srai_epi32 (_mm_sub_epi32 (f0, f2), 4));
+            f3 = _mm_add_epi32 (f3, _mm_srai_epi32 (_mm_sub_epi32 (f2, f3), 4));
+            f4 = _mm_add_epi32 (f4, _mm_srai_epi32 (_mm_sub_epi32 (f3, f4), 4));
+            val = _mm_srai_epi32 (_mm_sub_epi32 (f4, f5), 4);
+            f5 = _mm_add_epi32 (f5, val);
+            f6 = _mm_add_epi32 (f6, _mm_srai_epi32 (_mm_sub_epi32 (val, f6), 3));
+            val = _mm_add_epi32 (_mm_sub_epi32 (f1, f5), _mm_srai_epi32 (_mm_mul_epu32 (f6, fac), 2));
+            l_value = _mm_cvtsi128_si32 (val);
+            r_value = _mm_cvtsi128_si32 (_mm_srli_si128 (val, 8));
+        }
+
+        crc += (crc << 1) + (*output++ = l_byte & 0xff);
+        crc += (crc << 1) + (*output++ = r_byte & 0xff);
+        fac = _mm_sub_epi32 (fac, _mm_srai_epi32 (_mm_add_epi32 (fac, v_512), 10));
+    }
+
+    if (0) {
+out_of_data:
+        result = 0;
+    }
+
+#define DSD_EXTRACT(vec,lv,rv) (_mm_storeu_si128 ((__m128i *) tmp, vec), lv = tmp [0], rv = tmp [2])
+    DSD_EXTRACT (f1, l_filter1, r_filter1); DSD_EXTRACT (f2, l_filter2, r_filter2);
+    DSD_EXTRACT (f3, l_filter3, r_filter3); DSD_EXTRACT (f4, l_filter4, r_filter4);
+    DSD_EXTRACT (f5, l_filter5, r_filter5); DSD_EXTRACT (f6, l_filter6, r_filter6);
+    DSD_EXTRACT (fac, l_factor, r_factor);
+#undef DSD_EXTRACT
+
+    DSD_HIGH_SAVE;
+    DSD_STORE_FILTERS (l_, wps->dsd.filters);
+    DSD_STORE_FILTERS (r_, wps->dsd.filters + 1);
+    return result;
+}
+
+#else
+
+#if defined(__GNUC__)
+__attribute__ ((noinline))
+#endif
+static int decode_high_stereo (WavpackStream *wps, int32_t *output, int sample_count)
+{
+    int32_t *eptr = output + sample_count * 2;
+    int result = sample_count;
+    DSD_HIGH_LOCALS;
+    DSD_LOAD_FILTERS (l_, wps->dsd.filters);
+    DSD_LOAD_FILTERS (r_, wps->dsd.filters + 1);
+
+    while (output < eptr) {
+        int bitcount = 8;
+
+        l_value = l_filter1 - l_filter5 + ((l_filter6 * l_factor) >> 2);
+        r_value = r_filter1 - r_filter5 + ((r_filter6 * r_factor) >> 2);
+
+        while (bitcount--) {
+            DSD_HIGH_DECIDE (l_);
+            DSD_HIGH_FILTERS (l_);
+            DSD_HIGH_DECIDE (r_);
+            DSD_HIGH_FILTERS (r_);
+        }
+
+        crc += (crc << 1) + (*output++ = l_byte & 0xff);
+        crc += (crc << 1) + (*output++ = r_byte & 0xff);
+        l_factor -= (l_factor + 512) >> 10;
+        r_factor -= (r_factor + 512) >> 10;
+    }
+
+    if (0) {
+out_of_data:
+        result = 0;
+    }
+
+    DSD_HIGH_SAVE;
+    DSD_STORE_FILTERS (l_, wps->dsd.filters);
+    DSD_STORE_FILTERS (r_, wps->dsd.filters + 1);
+    return result;
+}
+
+#endif
+
+static int decode_high (WavpackStream *wps, int32_t *output, int sample_count)
+{
+    if (wps->wphdr.flags & MONO_DATA)
+        return decode_high_mono (wps, output, sample_count);
+    else
+        return decode_high_stereo (wps, output, sample_count);
 }
 
 /*------------------------------------------------------------------------------------------------------------------------*/
