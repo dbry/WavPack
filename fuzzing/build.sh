@@ -27,6 +27,11 @@ $CXX $CXXFLAGS -std=c++11 -I$SRC/wavpack/include -I$SRC/wavpack/cli \
      $SRC/wavpack/fuzzing/fuzzer.cc -o $OUT/fuzzer \
      $LIB_FUZZING_ENGINE $SRC/wavpack/src/.libs/libwavpack.a
 
+# second target: hybrid files with their correction (.wvc) files
+$CXX $CXXFLAGS -std=c++11 -I$SRC/wavpack/include \
+     $SRC/wavpack/fuzzing/fuzzer_wvc.cc -o $OUT/fuzzer_wvc \
+     $LIB_FUZZING_ENGINE $SRC/wavpack/src/.libs/libwavpack.a
+
 # add seed corpus
 cp $SRC/wavpack/fuzzing/*_seed_corpus.zip $OUT/
 

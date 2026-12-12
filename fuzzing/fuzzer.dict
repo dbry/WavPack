@@ -1,30 +1,61 @@
 #
-# AFL dictionary for WAV
-# -----------------------------
+# libFuzzer / AFL dictionary for WavPack files (fuzzer.cc and fuzzer_wvc.cc)
 #
-# Created by AFLSmart's authors
-#
+# Byte strings the fuzzer can insert or overwrite as a mutation, to get past the checks that
+# random byte changes rarely satisfy: block and tag signatures, stream versions, and metadata
+# sub-block headers (an ID byte, with ID_ODD_SIZE 0x40 and ID_LARGE 0x80 flags, then the size in
+# 16-bit words: one byte, or three with ID_LARGE). The values are from include/wavpack.h.
 #
 
-header_RIFF="RIFF"
-header_WAVE="WAVE"
-header_RIFF64="RF64"
-header_WAVPACK="wvpk"
-header_TAG1="APETAGEX"
-header_TAG2="TAG"
-header_TAG3="TAG+"
+# block header: "wvpk", 32-bit block size, then the 16-bit stream version (0x402 - 0x410)
+block_id="wvpk"
+version_402="\x02\x04"
+version_407="\x07\x04"
+version_410="\x10\x04"
 
-chunk_FMT="fmt "
-chunk_DATA="data"
-chunk_FACT="fact"
-chunk_SINT="sInt"
-chunk_WAVL="wavl"
-chunk_CUE="cue "
-chunk_PLST="plst"
-chunk_LABL="labl"
-chunk_NOTE="note"
-chunk_LTXE="ltxt"
-chunk_LIST="list"
-chunk_ADTL="adtl"
-chunk_SMPL="smpl"
-chunk_INST="inst"
+# metadata sub-block headers (ID, size in words)
+decorr_terms_1="\x02\x01"
+decorr_terms_8="\x02\x08"
+decorr_terms_odd="\x42\x03"
+decorr_weights="\x03\x05"
+decorr_weights_odd="\x43\x01"
+decorr_samples="\x04\x10"
+entropy_vars_mono="\x05\x03"
+entropy_vars_stereo="\x05\x06"
+hybrid_profile="\x06\x02"
+shaping_weights="\x07\x02"
+float_info="\x08\x02"
+int32_info="\x09\x02"
+wv_bitstream="\x0a"
+wv_bitstream_large="\x8a"
+wvc_bitstream="\x0b"
+wvc_bitstream_large="\x8b"
+wvx_bitstream_large="\x8c"
+channel_info="\x0d\x01"
+channel_info_odd="\x4d\x02"
+channel_info_large="\x8d"
+dsd_block="\x0e"
+dsd_block_large="\x8e"
+riff_header="\x21"
+riff_header_large="\xa1"
+riff_trailer="\x22"
+alt_header="\x23"
+alt_trailer="\x24"
+config_block="\x25\x01"
+config_block_odd="\x65\x02"
+md5_checksum="\x26\x08"
+sample_rate_odd="\x67\x02"
+alt_extension="\x28\x02"
+alt_md5_checksum="\x29\x08"
+new_config_block="\x2a\x01"
+new_config_block_odd="\x6a\x02"
+channel_identities="\x2b\x01"
+wvx_new_bitstream_large="\xac"
+block_checksum_2="\x2f\x01"
+block_checksum_4="\x2f\x02"
+
+# tags: APEv2 header/footer (signature, then version 1000 or 2000) and ID3v1
+apetag="APETAGEX"
+apetag_v1="\xe8\x03\x00\x00"
+apetag_v2="\xd0\x07\x00\x00"
+id3v1="TAG"
