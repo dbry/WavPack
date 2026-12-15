@@ -928,13 +928,15 @@ uint32_t bs_close_read (Bitstream *bs)
 // function forces a seek to the end of the file to pick up any trailing wrapper
 // stored there (then use WavPackGetWrapper**() to obtain). This can obviously only
 // be used for seekable files (not pipes) and is not available for pre-4.0 WavPack
-// files.
+// files. This won't do anything if called again before the wrapper is freed.
 
 void WavpackSeekTrailingWrapper (WavpackContext *wpc)
 {
-    if (!wpc->seek_failure && (wpc->open_flags & OPEN_WRAPPER) &&
-        wpc->reader->can_seek (wpc->wv_in) && !wpc->stream3)
+    if (!wpc->seek_failure && !wpc->trailing_wrapper_read && (wpc->open_flags & OPEN_WRAPPER) &&
+        wpc->reader->can_seek (wpc->wv_in) && !wpc->stream3) {
             seek_eof_information (wpc, NULL, TRUE);
+            wpc->trailing_wrapper_read = 1;     // don't do this again until this wrapper is freed
+    }
 }
 
 // Get any MD5 checksum stored in the metadata (should be called after reading
@@ -1243,20 +1245,21 @@ static int seek_eof_information (WavpackContext *wpc, int64_t *final_index, int 
             meta_size = (meta_id & ID_ODD_SIZE) ? meta_bc - 1 : meta_bc;
             meta_id &= ID_UNIQUE;
 
-            if (get_wrapper && (meta_id == ID_RIFF_TRAILER || (alt_types && meta_id == ID_ALT_TRAILER)) && meta_bc) {
-                wpc->wrapper_data = (unsigned char *)realloc (wpc->wrapper_data, wpc->wrapper_bytes + meta_bc);
+            if (get_wrapper && (meta_id == ID_RIFF_TRAILER || (alt_types && meta_id == ID_ALT_TRAILER)) && meta_bc &&
+                wpc->wrapper_bytes < MAX_WRAPPER_BYTES && wpc->wrapper_bytes + meta_bc > wpc->wrapper_bytes) {
+                    wpc->wrapper_data = (unsigned char *)realloc (wpc->wrapper_data, wpc->wrapper_bytes + meta_bc);
 
-                if (!wpc->wrapper_data) {
-                    reader->set_pos_abs (id, restore_pos);
-                    return FALSE;
-                }
+                    if (!wpc->wrapper_data) {
+                        reader->set_pos_abs (id, restore_pos);
+                        return FALSE;
+                    }
 
-                if (reader->read_bytes (id, wpc->wrapper_data + wpc->wrapper_bytes, meta_bc) == meta_bc)
-                    wpc->wrapper_bytes += meta_size;
-                else {
-                    reader->set_pos_abs (id, restore_pos);
-                    return FALSE;
-                }
+                    if (reader->read_bytes (id, wpc->wrapper_data + wpc->wrapper_bytes, meta_bc) == meta_bc)
+                        wpc->wrapper_bytes += meta_size;
+                    else {
+                        reader->set_pos_abs (id, restore_pos);
+                        return FALSE;
+                    }
             }
             else if (meta_id == ID_MD5_CHECKSUM || (alt_types && meta_id == ID_ALT_MD5_CHECKSUM)) {
                 if (meta_bc == 16 && bcount >= 16) {
