@@ -284,13 +284,15 @@ int ParseDsdiffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpa
         }
         else {          // just copy unknown chunks to output file
 
-            int bytes_to_copy = (int)(((dff_chunk_header.ckDataSize) + 1) & ~(int64_t)1);
+            int bytes_to_copy;
             char *buff;
 
-            if (bytes_to_copy < 0 || bytes_to_copy > 4194304) {
+            if (dff_chunk_header.ckDataSize < 0 || dff_chunk_header.ckDataSize > 4194304) {
                 error_line ("%s is not a valid .DFF file!", infilename);
                 return WAVPACK_SOFT_ERROR;
             }
+
+            bytes_to_copy = (int)(((dff_chunk_header.ckDataSize) + 1) & ~(int64_t)1);
 
             buff = malloc (bytes_to_copy);
 

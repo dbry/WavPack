@@ -340,7 +340,7 @@ int ParseAiffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpack
         else {          // just copy unknown chunks to output file
             char *buff;
 
-            if (padded_chunk_size < 0 || padded_chunk_size > 4194304) {
+            if (chunk_header.ckSize > 4194304) {
                 error_line ("%s is not a valid .AIF%c file!", infilename, aiff_chunk_header.formType [3]);
                 return WAVPACK_SOFT_ERROR;
             }
