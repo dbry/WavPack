@@ -303,7 +303,7 @@ int ParseRiffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpack
                     return WAVPACK_SOFT_ERROR;
                 }
 
-                if (!total_samples) {
+                if (total_samples <= 0) {
                     error_line ("this .WAV file has no audio samples, probably is corrupt!");
                     return WAVPACK_SOFT_ERROR;
                 }

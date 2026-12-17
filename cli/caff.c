@@ -497,7 +497,7 @@ int ParseCaffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpack
 
                 total_samples = (caf_chunk_header.mChunkSize - 4) / caf_audio_format.mBytesPerPacket;
 
-                if (!total_samples) {
+                if (total_samples <= 0) {
                     error_line ("this .CAF file has no audio samples, probably is corrupt!");
                     return WAVPACK_SOFT_ERROR;
                 }
