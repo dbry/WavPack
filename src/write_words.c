@@ -328,16 +328,20 @@ int32_t FASTCALL send_word (WavpackStream *wps, int32_t value, int chan)
 // stereo data rather than a single sample. Unlike the generalized
 // send_word(), it does not return values because it always encodes
 // the exact value passed.
+//
+// This is the reference version, which is also used to finish a buffer when
+// the bitstream gets close to the end of its buffer (see below). It starts at
+// channel sample "csamples" (which must be even for stereo).
 
-void send_words_lossless (WavpackStream *wps, int32_t *buffer, int32_t nsamples)
+static void send_words_lossless_ref (WavpackStream *wps, int32_t *buffer, int32_t nsamples, int32_t csamples)
 {
     struct entropy_data *c = wps->w.c;
-    int32_t value, csamples;
+    int32_t value;
 
     if (!(wps->wphdr.flags & MONO_DATA))
         nsamples *= 2;
 
-    for (csamples = 0; csamples < nsamples; ++csamples) {
+    for (; csamples < nsamples; ++csamples) {
         int sign = ((value = *buffer++) < 0) ? 1 : 0;
         uint32_t ones_count, low, high;
 
@@ -438,6 +442,386 @@ void send_words_lossless (WavpackStream *wps, int32_t *buffer, int32_t nsamples)
             flush_word (wps);
     }
 }
+
+// The fast version of send_words_lossless(), for platforms with BITSTREAM_SHORTS (little-
+// endian); defining NO_BITBUF64 (as for the decoder) forces the reference version. It's
+// also used on 32-bit targets, where the 64-bit bit buffer and pending bits take register
+// pairs: it's still faster there on modern CPUs, though not on a Core 2 Duo (mono). All
+// the encoder state (the six medians, zeros_acc, the holding state and the
+// pending code bits) and the bitstream state are kept in local variables for the duration
+// of the call and written back at the end, so the compiler can keep most of it in registers
+// (the original version had to store and reload the WavpackStream fields around every call
+// to flush_word() and every bitstream write).
+//
+// The bitstream is written with a 64-bit bit buffer that holds fewer than 16 bits between
+// writes. Each write ORs in up to 48 new bits, stores the whole buffer (8 bytes, little-
+// endian) at the current pointer, and then advances the pointer by the number of complete
+// 16-bit words. This has no branches; the bytes stored beyond the complete words are simply
+// rewritten by the next store. Because of this, and because one sample can write a lot of
+// bits in the rare cases, the loops stop short of the end of the buffer and the reference
+// version above finishes the buffer with the normal bitstream macros (including setting the
+// overflow error). Note that this is not just an error case: the block buffer can be sized
+// so that the bitstream comes close to its end.
+//
+// The per-sample logic is described at ENCODE_SAMPLE.
+
+#if defined(BITSTREAM_SHORTS) && !defined(NO_BITBUF64)
+
+// One sample can write at most about 210 bits in the worst case (a zero run, the pending bits
+// with an escape and two Elias codes, and this sample's code bits), which is 14 16-bit words.
+// The loops run in chunks that can't get closer than ENC_MARGIN words to the end of the
+// buffer (allowing for the 8-byte stores), and the reference version finishes the buffer.
+
+#define ENC_WORDS_PER_SAMPLE 16
+
+#ifndef ENC_MARGIN          // (can be made larger for testing, to exercise the reference version)
+#define ENC_MARGIN 64
+#endif
+
+// Number of int32_t values (a multiple of chans) for the next chunk, given the values left
+// (a multiple of chans) and the number of 16-bit words left before the limit. Note that the
+// second case is never more than values_left, because values_left > words_left / 16.
+
+#define CHUNK_SAMPLES(values_left, words_left, chans)                           \
+    ((values_left) <= (words_left) / ENC_WORDS_PER_SAMPLE ?                     \
+        (values_left) : ((words_left) / (ENC_WORDS_PER_SAMPLE * (chans)) + 1) * (chans))
+
+// The pending bits for the previous sample (see ENCODE_SAMPLE) have this flag in pend_count
+// when the held ones count is LIMIT_ONES or more (in big_ones), which requires the escape.
+
+#define PEND_ESCAPE 0x100
+
+// branchless select (mask is all ones or all zeros)
+
+#define SELECT(mask, a, b) ((b) ^ (((a) ^ (b)) & (mask)))
+
+// Without this, gcc notices that the masks can only be all ones or all zeros and often turns
+// the selects back into branches (which is what we're trying to avoid). The empty asm makes
+// the value opaque to the compiler.
+
+#if defined(__GNUC__) || defined(__clang__)
+#define OPAQUE(x) __asm__ ("" : "+r" (x))
+#define UNLIKELY(x) __builtin_expect (!!(x), 0)
+#else
+#define OPAQUE(x) (void) 0
+#define UNLIKELY(x) (x)
+#endif
+
+// Write the low nbits of value (bits above that must be zero), with bitcount + nbits <= 63.
+// After this there are fewer than 16 bits in the buffer again.
+
+#define PUT_BITS(value, nbits) do {                                             \
+    bitbuf |= (uint64_t) (value) << bitcount;                                   \
+    bitcount += (nbits);                                                        \
+    memcpy (ptr, &bitbuf, 8);                                                   \
+    ptr += bitcount >> 4;                                                       \
+    bitbuf >>= bitcount & 48;                                                   \
+    bitcount &= 15;                                                             \
+} while (0)
+
+// Write the "Elias-style" code used for zero runs and the ones-count escape: a unary count
+// of ones (the number of significant bits in value, cbits) terminated by a zero, followed by
+// the (cbits - 1) bits below the MSB (LSB first). This (like everything in the loops) is
+// inline code, not a function call: a call anywhere in a loop makes the compiler keep most
+// of the state in callee-saved registers or on the stack.
+
+#define PUT_ELIAS(value) do {                                                   \
+    uint32_t ev = (value), ecbits = count_bits (ev);                            \
+                                                                                \
+    PUT_BITS (((uint64_t) 1 << ecbits) - 1, ecbits + 1);                        \
+                                                                                \
+    if (ecbits > 1)                                                             \
+        PUT_BITS (ev & ((1U << (ecbits - 1)) - 1), ecbits - 1);                 \
+} while (0)
+
+// The local variables used by ENCODE_SAMPLE, and their loading from and storing back to the
+// WavpackStream. All the state is kept in local variables (rather than in a structure) so
+// that the compiler has the best chance of keeping it in registers.
+
+#define ENCODER_LOCALS                                                          \
+    uint16_t *ptr = wps->wvbits.ptr;                                            \
+    uint64_t bitbuf = wps->wvbits.sr, pend_data = 0;                            \
+    uint32_t bitcount = wps->wvbits.bc, pend_count = 0;                         \
+    uint32_t holding_zero = wps->w.holding_zero;                                \
+    uint32_t zeros_acc = wps->w.zeros_acc, big_ones = 0;                        \
+    uint32_t med00 = wps->w.c [0].median [0], med01 = wps->w.c [0].median [1];  \
+    uint32_t med02 = wps->w.c [0].median [2], med10 = wps->w.c [1].median [0];  \
+    uint32_t med11 = wps->w.c [1].median [1], med12 = wps->w.c [1].median [2]
+
+// convert the reference version's pending state (see ENCODE_SAMPLE)
+
+#define LOAD_PENDING() do {                                                     \
+    if (holding_zero) {                                                         \
+        if (wps->w.holding_one >= LIMIT_ONES) {                                 \
+            big_ones = wps->w.holding_one;                                      \
+            pend_data = wps->w.pend_data;                                       \
+            pend_count = wps->w.pend_count | PEND_ESCAPE;                       \
+        }                                                                       \
+        else {                                                                  \
+            pend_data = ((uint64_t) wps->w.pend_data << (wps->w.holding_one + 1)) | \
+                ((1U << wps->w.holding_one) - 1);                               \
+            pend_count = wps->w.holding_one + 1 + wps->w.pend_count;            \
+        }                                                                       \
+    }                                                                           \
+} while (0)
+
+// Store the state back, converting back to the reference version's pending state (and
+// writing any pending code bits without holding zero, which the reference version would
+// have written already).
+
+#define STORE_STATE() do {                                                      \
+    if (!holding_zero) {                                                        \
+        if (pend_count)                                                         \
+            PUT_BITS (pend_data, pend_count);                                   \
+                                                                                \
+        wps->w.holding_one = wps->w.pend_data = wps->w.pend_count = 0;          \
+    }                                                                           \
+    else if (pend_count & PEND_ESCAPE) {                                        \
+        wps->w.holding_one = big_ones;                                          \
+        wps->w.pend_data = (uint32_t) pend_data;                                \
+        wps->w.pend_count = pend_count & ~PEND_ESCAPE;                          \
+    }                                                                           \
+    else {                                                                      \
+        int ones = 0;                                                           \
+                                                                                \
+        while ((pend_data >> ones) & 1)                                         \
+            ones++;                                                             \
+                                                                                \
+        wps->w.holding_one = ones;                                              \
+        wps->w.pend_data = (uint32_t) (pend_data >> (ones + 1));                \
+        wps->w.pend_count = pend_count - ones - 1;                              \
+    }                                                                           \
+                                                                                \
+    wps->w.holding_zero = holding_zero;                                         \
+    wps->w.zeros_acc = zeros_acc;                                               \
+    wps->wvbits.ptr = ptr;                                                      \
+    wps->wvbits.sr = (uint32_t) bitbuf;                                         \
+    wps->wvbits.bc = bitcount;                                                  \
+    wps->w.c [0].median [0] = med00; wps->w.c [0].median [1] = med01;           \
+    wps->w.c [0].median [2] = med02; wps->w.c [1].median [0] = med10;           \
+    wps->w.c [1].median [1] = med11; wps->w.c [1].median [2] = med12;           \
+} while (0)
+
+// Encode one sample (value, an int32_t lvalue that is modified) using the medians med0,
+// med1 and med2 of its channel. The bitstream is the same as the reference version's, but
+// the pending state is kept differently. In the reference version, a sample that leaves
+// "holding zero" set holds its ones count (times two, holding_one) and its code bits
+// (pend_data), and these are written by the next sample's call to flush_word(): the ones
+// (plus one more if the next sample's ones count is not zero), a zero, and the code bits.
+// Here, those bits are built right away, as the ones and the zero followed by the code bits,
+// in pend_data / pend_count. Adding the extra one is then simply (pend_data << 1) | 1, since
+// the bits start with the ones. When a sample clears holding zero, its code bits are written
+// immediately by the reference version; here they are also put in pend_data (without any
+// ones or a zero) and written at the start of the next sample (or at the end), so that every
+// sample writes exactly once.
+//
+// The medians are updated, and the ones count, the base (low) and the maximum code value
+// (maxcode) are found, as in the reference version, but mostly with masks instead of
+// branches: the value is compared with the first two thresholds (median 0 and medians 0 + 1)
+// by the signs of the differences, and only ones counts of 2 or more (about 8% of samples),
+// which use the third median (and a division for 3 or more), take a branch. Unlike the
+// decoder, the encoder knows every value up front, so it's not limited by a serial chain
+// through the bitstream, and branch mispredictions (about 1.3 per sample) were the main cost
+// of the branchy version. The branchless version executes more instructions, though, so it
+// pays to keep it short.
+//
+// Zero runs (both median [0] < 2 and not holding zero) and ones counts of LIMIT_ONES or more
+// (that require the escape) are rare and take separate paths.
+
+#define ENCODE_SAMPLE(value, med0, med1, med2) do {                             \
+    uint32_t sign, low, maxcode, code, nbits, ones_count, extra_one, held_ones; \
+    uint64_t code_bits;                                                         \
+                                                                                \
+    if (UNLIKELY (!(((med00 | med10) >> 1) | holding_zero))) {                  \
+        if (pend_count) {                                                       \
+            PUT_BITS (pend_data, pend_count);                                   \
+            pend_data = pend_count = 0;                                         \
+        }                                                                       \
+                                                                                \
+        if (zeros_acc) {                                                        \
+            if (value) {                                                        \
+                PUT_ELIAS (zeros_acc);                                          \
+                zeros_acc = 0;                                                  \
+            }                                                                   \
+            else {                                                              \
+                zeros_acc++;                                                    \
+                break;                                                          \
+            }                                                                   \
+        }                                                                       \
+        else if (value)                                                         \
+            PUT_BITS (0, 1);                                                    \
+        else {                                                                  \
+            med00 = med01 = med02 = med10 = med11 = med12 = 0;                  \
+            zeros_acc = 1;                                                      \
+            break;                                                              \
+        }                                                                       \
+    }                                                                           \
+                                                                                \
+    sign = (uint32_t) value >> 31;                                              \
+    value ^= 0 - (int32_t) sign;                                                \
+                                                                                \
+    {                                                                           \
+        uint32_t m0 = med0 >> 4, m1 = med1 >> 4, m2 = med2 >> 4;                \
+        uint32_t g0 = m0 + 1, g1 = m1 + 1, g2 = m2 + 1;                         \
+        uint32_t rem0 = (uint32_t) (value) - g0, rem1 = rem0 - g1;              \
+        uint32_t below0 = (uint32_t) ((int32_t) rem0 >> 31);                    \
+        uint32_t below1 = (uint32_t) ((int32_t) rem1 >> 31);                    \
+        uint32_t lz;                                                            \
+                                                                                \
+        OPAQUE (below0); OPAQUE (below1);                                       \
+        low = (g0 & ~below0) + (g1 & ~below1);                                  \
+        maxcode = SELECT (below1, SELECT (below0, m0, m1), m2);  /* (less 1) */ \
+        ones_count = 2 + below0 + below1;   /* (the masks are 0 or -1) */       \
+                                                                                \
+        med0 += (((med0 + DIV0) / DIV0) * 5 & ~below0) -                        \
+            (((med0 + (DIV0-2)) / DIV0) * 2 & below0);                          \
+        med1 += (((med1 + DIV1) / DIV1) * 5 & ~below1) -                        \
+            (((med1 + (DIV1-2)) / DIV1) * 2 & below1 & ~below0);                \
+                                                                                \
+        /* the third median is only used for ones counts of 2 or more (about    \
+           8% of samples), so a branch is cheaper here */                       \
+                                                                                \
+        if (UNLIKELY (!below1)) {                                               \
+            if (rem1 < g2)                                                      \
+                med2 -= ((med2 + (DIV2-2)) / DIV2) * 2;                         \
+            else {                                                              \
+                uint32_t quotient = rem1 / g2;                                  \
+                                                                                \
+                ones_count += quotient;                                         \
+                low += quotient * g2;                                           \
+                med2 += ((med2 + DIV2) / DIV2) * 5;                             \
+            }                                                                   \
+        }                                                                       \
+                                                                                \
+        /* The code (with maxcode | 1 to handle maxcode values of 0 and 1       \
+           without a branch, as in the decoder), followed by the sign bit. If   \
+           the code is at least extras, it's sent as code + extras, with the    \
+           low bit after the others; t is that, or else the code shifted left. */ \
+                                                                                \
+        code = (uint32_t) (value) - low;                                        \
+        lz = 32 - count_bits (maxcode | 1);     /* (leading zeros) */           \
+        {                                                                       \
+            uint32_t extras = (0xffffffffU >> lz) ^ maxcode;                    \
+            uint32_t take = code >= extras;                                     \
+            uint32_t t = code + (take ? extras : code);                         \
+                                                                                \
+            code_bits = (t >> 1) | ((uint64_t) ((t & 1) | (sign << take)) << (31 - lz)); \
+            nbits = 32 - lz + take;                                             \
+        }                                                                       \
+    }                                                                           \
+                                                                                \
+    /* Write the previous sample's pending bits, with the extra one if it was   \
+       holding zero and this ones count isn't zero. The escape case writes 16   \
+       ones and a zero, the rest of the ones count, and then the code bits. */  \
+                                                                                \
+    extra_one = (ones_count != 0) & holding_zero;                               \
+                                                                                \
+    if (UNLIKELY (pend_count & PEND_ESCAPE)) {                                  \
+        PUT_BITS ((1U << LIMIT_ONES) - 1, LIMIT_ONES + 1);                      \
+        PUT_ELIAS (big_ones + extra_one - LIMIT_ONES);                          \
+        PUT_BITS (pend_data, pend_count & ~PEND_ESCAPE);                        \
+    }                                                                           \
+    else                                                                        \
+        PUT_BITS ((pend_data << extra_one) | extra_one, pend_count + extra_one); \
+                                                                                \
+    /* This sample's pending bits. If it was holding zero and this ones count   \
+       is zero, holding zero is cleared and only the code bits are pending.     \
+       Otherwise holding zero is set and the held ones count is twice the ones  \
+       count (less the extra one), so the pending bits are that many ones, a    \
+       zero, and the code bits. */                                              \
+                                                                                \
+    held_ones = (ones_count - extra_one) * 2;                                   \
+    holding_zero = (ones_count != 0) | (holding_zero ^ 1);                      \
+                                                                                \
+    if (UNLIKELY (held_ones >= LIMIT_ONES)) {                                   \
+        big_ones = held_ones;                                                   \
+        pend_data = code_bits;                                                  \
+        pend_count = nbits | PEND_ESCAPE;                                       \
+    }                                                                           \
+    else {                                                                      \
+        pend_data = (code_bits << (held_ones + holding_zero)) | ((1U << held_ones) - 1); \
+        pend_count = held_ones + holding_zero + nbits;                          \
+    }                                                                           \
+} while (0)
+
+// Encode mono or stereo samples (separate functions so that each loop gets the registers
+// to itself) until done or until the bitstream buffer is nearly full. Returns the number of
+// channel samples (i.e., int32_t values) processed.
+
+#if defined(__GNUC__)
+__attribute__ ((noinline))
+#endif
+static int32_t send_words_mono (WavpackStream *wps, int32_t *buffer, int32_t nsamples)
+{
+    uint16_t *limit = wps->wvbits.end - ENC_MARGIN;
+    int32_t *bptr = buffer, *eptr = buffer + nsamples;
+    ENCODER_LOCALS;
+
+    LOAD_PENDING ();
+
+    while (bptr < eptr && ptr < limit) {
+        int32_t *cptr = bptr + CHUNK_SAMPLES (eptr - bptr, limit - ptr, 1);
+
+        while (bptr < cptr) {
+            int32_t value = *bptr++;
+
+            ENCODE_SAMPLE (value, med00, med01, med02);
+        }
+    }
+
+    STORE_STATE ();
+    return (int32_t) (bptr - buffer);
+}
+
+#if defined(__GNUC__)
+__attribute__ ((noinline))
+#endif
+static int32_t send_words_stereo (WavpackStream *wps, int32_t *buffer, int32_t nsamples)
+{
+    uint16_t *limit = wps->wvbits.end - ENC_MARGIN;
+    int32_t *bptr = buffer, *eptr = buffer + nsamples * 2;
+    ENCODER_LOCALS;
+
+    LOAD_PENDING ();
+
+    while (bptr < eptr && ptr < limit) {
+        int32_t *cptr = bptr + CHUNK_SAMPLES (eptr - bptr, limit - ptr, 2);
+
+        while (bptr < cptr) {
+            int32_t left = bptr [0], right = bptr [1];
+
+            ENCODE_SAMPLE (left, med00, med01, med02);
+            ENCODE_SAMPLE (right, med10, med11, med12);
+            bptr += 2;
+        }
+    }
+
+    STORE_STATE ();
+    return (int32_t) (bptr - buffer);
+}
+
+void send_words_lossless (WavpackStream *wps, int32_t *buffer, int32_t nsamples)
+{
+    int32_t csamples = 0, mono = wps->wphdr.flags & MONO_DATA;
+
+    if (nsamples <= 0)
+        return;
+
+    if (wps->wvbits.end - wps->wvbits.ptr > ENC_MARGIN)
+        csamples = mono ? send_words_mono (wps, buffer, nsamples) : send_words_stereo (wps, buffer, nsamples);
+
+    if (csamples < (mono ? nsamples : nsamples * 2))
+        send_words_lossless_ref (wps, buffer + csamples, nsamples, csamples);
+}
+
+#else
+
+void send_words_lossless (WavpackStream *wps, int32_t *buffer, int32_t nsamples)
+{
+    send_words_lossless_ref (wps, buffer, nsamples, 0);
+}
+
+#endif
 
 // Used by send_word() and send_word_lossless() to actually send most the
 // accumulated data onto the bitstream. This is also called directly from
