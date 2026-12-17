@@ -500,10 +500,10 @@ static void send_words_lossless_ref (WavpackStream *wps, int32_t *buffer, int32_
 // the value opaque to the compiler.
 
 #if defined(__GNUC__) || defined(__clang__)
-#define OPAQUE(x) __asm__ ("" : "+r" (x))
+#define OPAQUE_MASK(x) __asm__ ("" : "+r" (x))
 #define UNLIKELY(x) __builtin_expect (!!(x), 0)
 #else
-#define OPAQUE(x) (void) 0
+#define OPAQUE_MASK(x) (void) 0
 #define UNLIKELY(x) (x)
 #endif
 
@@ -668,7 +668,7 @@ static void send_words_lossless_ref (WavpackStream *wps, int32_t *buffer, int32_
         uint32_t below1 = (uint32_t) ((int32_t) rem1 >> 31);                    \
         uint32_t lz;                                                            \
                                                                                 \
-        OPAQUE (below0); OPAQUE (below1);                                       \
+        OPAQUE_MASK (below0); OPAQUE_MASK (below1);                             \
         low = (g0 & ~below0) + (g1 & ~below1);                                  \
         maxcode = SELECT (below1, SELECT (below0, m0, m1), m2);  /* (less 1) */ \
         ones_count = 2 + below0 + below1;   /* (the masks are 0 or -1) */       \
