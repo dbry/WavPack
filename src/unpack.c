@@ -336,6 +336,33 @@ static void decorr_mono_single (struct decorr_pass *dpp, int32_t *buffer, int32_
 
 #define SAMS_R_R(rs) (rs)
 
+// The weight arithmetic (as in the encoder): each lane holds its 16-bit weight in the high word
+// and the rounding constant (512) in the low word, so PMADDWD adds the rounding for free and the
+// weight update is a 32-bit add that wraps the weight at 16 bits by itself (delta holds the deltas
+// << 16). The low part of the prediction is PMADDWD ([1, low 15 bits of sam], [512, weight]) >> 10
+// and the high part PMADDWD ([0, sam >> 15], [512, weight]) << 5, exact for |sam| < 2^30. The
+// "lean" versions take sam itself, the "gen" versions D = 2 * sam (+1 for some term 18 values; see
+// GEN_STEP). With SSSE3 (PSIGND) the update is delta "signed" by sam and then by the residual,
+// which also gives zero when either is zero (as update_weight () requires).
+
+#define WLANE(wt) ((int32_t) (((uint32_t) (wt) << 16) | 512))
+
+#define LEAN_HI(s) _mm_slli_epi32 (_mm_madd_epi16 (_mm_and_si128 (_mm_slli_epi32 (s, 1), himask), w), 5)
+#define LEAN_LO(s) _mm_srai_epi32 (_mm_madd_epi16 (_mm_or_si128 (_mm_slli_epi32 (_mm_and_si128 (s, low15), 16), one_lo), w), 10)
+#define GEN_HI(d) _mm_slli_epi32 (_mm_madd_epi16 (_mm_and_si128 (d, himask), w), 5)
+#define GEN_LO(d) _mm_srai_epi32 (_mm_madd_epi16 (_mm_or_si128 (_mm_and_si128 (_mm_slli_epi32 (d, 15), hi15), one_lo), w), 10)
+
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#define WUPD(s,in) (w = _mm_add_epi32 (w, _mm_sign_epi32 (_mm_sign_epi32 (delta, s), in)))
+#else
+#define WUPD(s,in) do {                                                                             \
+    __m128i zr_ = _mm_setzero_si128 (), sg_ = _mm_srai_epi32 (_mm_xor_si128 (s, in), 31);          \
+    __m128i dl_ = _mm_andnot_si128 (_mm_cmpeq_epi32 (in, zr_), _mm_andnot_si128 (_mm_cmpeq_epi32 (s, zr_), delta)); \
+    w = _mm_add_epi32 (w, _mm_sub_epi32 (_mm_xor_si128 (dl_, sg_), sg_));                           \
+} while (0)
+#endif
+
 // The generic step for any pair that includes a term 1, 17 or 18 pass. Instead of "sam" it
 // computes D = 2 * sam (+1 for some term 18 values, which doesn't matter because only sam = D >> 1
 // is used), from which the low and high parts for PMADDWD can be extracted just as easily:
@@ -356,15 +383,11 @@ static void decorr_mono_single (struct decorr_pass *dpp, int32_t *buffer, int32_
     __m128i cp = _mm_add_epi32 (_mm_and_si128 (prev, m_c1), _mm_and_si128 (pp, m_c2));              \
     __m128i kk = _mm_sub_epi32 (_mm_and_si128 (_mm_add_epi32 (rs, rs), m_r), cp_prev);              \
     __m128i dd = _mm_add_epi32 (_mm_add_epi32 (_mm_and_si128 (pp, m_p), kk), cp);                   \
-    __m128i hi = _mm_slli_epi32 (_mm_madd_epi16 (_mm_srai_epi32 (dd, 16), w), 5);                   \
-    __m128i lo = _mm_srai_epi32 (_mm_add_epi32 (_mm_madd_epi16 (_mm_srli_epi16 (dd, 1), w),         \
-                    round_lo), 10);                                                                 \
-    __m128i sign = _mm_cmpgt_epi32 (zero, _mm_xor_si128 (dd, in));                                  \
-    __m128i dlt = _mm_andnot_si128 (_mm_or_si128 (_mm_cmpeq_epi32 (in, zero),                       \
-                    _mm_cmpeq_epi32 (_mm_and_si128 (dd, not1), zero)), delta);                      \
+    __m128i hi = GEN_HI (dd);                                                                       \
+    __m128i lo = GEN_LO (dd);                                                                       \
     cp_prev = cp;                                                                                   \
     prev = _mm_add_epi32 (_mm_add_epi32 (hi, in), lo);                                              \
-    w = _mm_xor_si128 (_mm_add_epi16 (_mm_xor_si128 (w, sign), dlt), sign);                         \
+    WUPD (_mm_and_si128 (dd, not1), in);                                                            \
     _mm_storel_epi64 ((__m128i *) (ring_a + (k) * 2), prev);                                        \
     _mm_storel_epi64 ((__m128i *) (ring_a + (k) * 2 + 16), prev);                                   \
     outb = _mm_unpackhi_epi64 (prev, prev);                                                         \
@@ -389,15 +412,11 @@ static void decorr_mono_single (struct decorr_pass *dpp, int32_t *buffer, int32_
     __m128i kk = _mm_sub_epi32 (_mm_and_si128 (_mm_add_epi32 (rs, rs), m_r), cp_prev);              \
     __m128i dd = _mm_add_epi32 (_mm_add_epi32 (_mm_and_si128 (pp, m_p), kk),                        \
                     _mm_add_epi32 (cp, _mm_and_si128 (sp, m_x)));                                   \
-    __m128i hi = _mm_slli_epi32 (_mm_madd_epi16 (_mm_srai_epi32 (dd, 16), w), 5);                   \
-    __m128i lo = _mm_srai_epi32 (_mm_add_epi32 (_mm_madd_epi16 (_mm_srli_epi16 (dd, 1), w),         \
-                    round_lo), 10);                                                                 \
-    __m128i sign = _mm_cmpgt_epi32 (zero, _mm_xor_si128 (dd, in));                                  \
-    __m128i dlt = _mm_andnot_si128 (_mm_or_si128 (_mm_cmpeq_epi32 (in, zero),                       \
-                    _mm_cmpeq_epi32 (_mm_and_si128 (dd, not1), zero)), delta);                      \
+    __m128i hi = GEN_HI (dd);                                                                       \
+    __m128i lo = GEN_LO (dd);                                                                       \
     cp_prev = cp;                                                                                   \
     prev = _mm_add_epi32 (_mm_add_epi32 (hi, in), lo);                                              \
-    w = _mm_xor_si128 (_mm_add_epi16 (_mm_xor_si128 (w, sign), dlt), sign);                         \
+    WUPD (_mm_and_si128 (dd, not1), in);                                                            \
     w = _mm_min_epi16 (_mm_max_epi16 (w, w_lo), w_hi);                                              \
     _mm_storel_epi64 ((__m128i *) (ring_a + (k) * 2), prev);                                        \
     _mm_storel_epi64 ((__m128i *) (ring_a + (k) * 2 + 16), prev);                                   \
@@ -415,15 +434,11 @@ static void decorr_mono_single (struct decorr_pass *dpp, int32_t *buffer, int32_
     __m128i rs = _mm_unpacklo_epi64 (_mm_loadl_epi64 ((__m128i *) (pa + (k) * 2)),                  \
                                      _mm_loadl_epi64 ((__m128i *) (pb + (((k) - 1) & 7) * 2)));     \
     __m128i sams = SAMS (rs);                                                                       \
-    __m128i hi = _mm_slli_epi32 (_mm_madd_epi16 (_mm_srli_epi32 (sams, 15), w), 5);                 \
-    __m128i lo = _mm_srai_epi32 (_mm_madd_epi16 (_mm_or_si128 (_mm_and_si128 (sams, low15), one_hi),\
-                    _mm_or_si128 (w, round)), 10);                                                  \
-    __m128i sign = _mm_cmpgt_epi32 (zero, _mm_xor_si128 (sams, in));                                \
-    __m128i dlt = _mm_andnot_si128 (_mm_or_si128 (_mm_cmpeq_epi32 (in, zero),                       \
-                    _mm_cmpeq_epi32 (sams, zero)), delta);                                          \
+    __m128i hi = LEAN_HI (sams);                                                                    \
+    __m128i lo = LEAN_LO (sams);                                                                    \
     prev2 = prev;                                                                                   \
     prev = _mm_add_epi32 (_mm_add_epi32 (hi, in), lo);                                              \
-    w = _mm_xor_si128 (_mm_add_epi16 (_mm_xor_si128 (w, sign), dlt), sign);                         \
+    WUPD (sams, in);                                                                                \
     _mm_storel_epi64 ((__m128i *) (ring_a + (k) * 2), prev);                                        \
     _mm_storel_epi64 ((__m128i *) (ring_a + (k) * 2 + 16), prev);                                   \
     outb = _mm_unpackhi_epi64 (prev, prev);                                                         \
@@ -442,7 +457,7 @@ static void decorr_stereo_pair (struct decorr_pass *dpp, int32_t *buffer, int32_
 {
     struct decorr_pass *dpa = dpp, *dpb = dpp + 1;
     int32_t ring_a [32], ring_b [32], wts [4], *pa, *pb, *bp;
-    __m128i w, delta, round, round_lo, low15, one_hi, not1, zero, prev, prev2, cp_prev, m_p, m_c1, m_c2, m_r, m_x, w_lo, w_hi;
+    __m128i w, delta, himask, hi15, low15, one_lo, not1, prev, prev2, cp_prev, m_p, m_c1, m_c2, m_r, m_x, w_lo, w_hi;
     int32_t ms [5] [2];
     int i, j, p;
 
@@ -490,9 +505,10 @@ static void decorr_stereo_pair (struct decorr_pass *dpp, int32_t *buffer, int32_
     }
 
     m_x = _mm_set_epi32 (ms [4] [1], ms [4] [1], ms [4] [0], ms [4] [0]);
-    w_lo = _mm_set_epi32 (ms [4] [1] ? -1024 & 0xffff : 0x8000, ms [4] [1] ? -1024 & 0xffff : 0x8000,
-                          ms [4] [0] ? -1024 & 0xffff : 0x8000, ms [4] [0] ? -1024 & 0xffff : 0x8000);
-    w_hi = _mm_set_epi32 (ms [4] [1] ? 1024 : 0x7fff, ms [4] [1] ? 1024 : 0x7fff, ms [4] [0] ? 1024 : 0x7fff, ms [4] [0] ? 1024 : 0x7fff);
+    w_lo = _mm_set_epi32 (WLANE (ms [4] [1] ? -1024 : -32768), WLANE (ms [4] [1] ? -1024 : -32768),
+                          WLANE (ms [4] [0] ? -1024 : -32768), WLANE (ms [4] [0] ? -1024 : -32768));
+    w_hi = _mm_set_epi32 (WLANE (ms [4] [1] ? 1024 : 32767), WLANE (ms [4] [1] ? 1024 : 32767),
+                          WLANE (ms [4] [0] ? 1024 : 32767), WLANE (ms [4] [0] ? 1024 : 32767));
     m_p = _mm_set_epi32 (ms [0] [1], ms [0] [1], ms [0] [0], ms [0] [0]);
     m_c1 = _mm_set_epi32 (ms [1] [1], ms [1] [1], ms [1] [0], ms [1] [0]);
     m_c2 = _mm_set_epi32 (ms [2] [1], ms [2] [1], ms [2] [0], ms [2] [0]);
@@ -505,14 +521,13 @@ static void decorr_stereo_pair (struct decorr_pass *dpp, int32_t *buffer, int32_
 
     // the main loop: pass A for sample i and pass B for sample i - 1
 
-    w = _mm_set_epi32 (dpb->weight_B & 0xffff, dpb->weight_A & 0xffff, dpa->weight_B & 0xffff, dpa->weight_A & 0xffff);
-    delta = _mm_set_epi32 (dpb->delta, dpb->delta, dpa->delta, dpa->delta);
-    round = _mm_set1_epi32 (512 << 16);
+    w = _mm_set_epi32 (WLANE (dpb->weight_B), WLANE (dpb->weight_A), WLANE (dpa->weight_B), WLANE (dpa->weight_A));
+    delta = _mm_slli_epi32 (_mm_set_epi32 (dpb->delta, dpb->delta, dpa->delta, dpa->delta), 16);
+    himask = _mm_set1_epi32 (-65536);
     low15 = _mm_set1_epi32 (0x7fff);
-    one_hi = _mm_set1_epi32 (0x10000);
-    round_lo = _mm_set1_epi32 (512);
+    one_lo = _mm_set1_epi32 (1);
+    hi15 = _mm_set1_epi32 (0x7fff0000);
     not1 = _mm_set1_epi32 (-2);
-    zero = _mm_setzero_si128 ();
     prev = _mm_unpacklo_epi64 (_mm_loadl_epi64 ((__m128i *) (ring_a + 14)), _mm_loadl_epi64 ((__m128i *) (ring_b + 12)));
     prev2 = _mm_unpacklo_epi64 (_mm_loadl_epi64 ((__m128i *) (ring_a + 12)), _mm_loadl_epi64 ((__m128i *) (ring_b + 10)));
     bp = buffer + 2;
@@ -528,14 +543,14 @@ static void decorr_stereo_pair (struct decorr_pass *dpp, int32_t *buffer, int32_
     else
         PAIR_LOOPS (GEN_STEP);
 
-    // retrieve the weights (sign-extending the 16-bit values) and do the final sample of pass B
+    // retrieve the weights (the 16-bit values in the high words) and do the final sample of pass B
     // (note that the pass A output for this sample is only in its ring, not the buffer)
 
     _mm_storeu_si128 ((__m128i *) wts, w);
-    dpa->weight_A = (int16_t) wts [0];
-    dpa->weight_B = (int16_t) wts [1];
-    dpb->weight_A = (int16_t) wts [2];
-    dpb->weight_B = (int16_t) wts [3];
+    dpa->weight_A = wts [0] >> 16;
+    dpa->weight_B = wts [1] >> 16;
+    dpb->weight_A = wts [2] >> 16;
+    dpb->weight_B = wts [3] >> 16;
 
     i = sample_count - 1;
     buffer [i * 2] = pair_scalar (dpb, ring_b, i - 1, 1, ring_a [((i - 1) & 7) * 2], &dpb->weight_A);
@@ -575,15 +590,13 @@ static void decorr_stereo_pair (struct decorr_pass *dpp, int32_t *buffer, int32_
 #define SINGLE_STEP(SAMS,CLAMP,RSTORE) do {                                                         \
     __m128i in = _mm_loadl_epi64 ((__m128i *) bp);                                                  \
     __m128i sams = SAMS;                                                                            \
-    __m128i hi = _mm_slli_epi32 (_mm_madd_epi16 (_mm_srli_epi32 (sams, 15), w), 5);                 \
+    __m128i wl = _mm_srli_epi32 (w, 16);       /* (the weight in the low word, off the chain) */    \
+    __m128i hi = _mm_slli_epi32 (_mm_madd_epi16 (_mm_srli_epi32 (sams, 15), wl), 5);                \
     __m128i lo = _mm_srai_epi32 (_mm_madd_epi16 (_mm_or_si128 (_mm_and_si128 (sams, low15), one_hi),\
-                    _mm_or_si128 (w, round)), 10);                                                  \
-    __m128i sign = _mm_cmpgt_epi32 (zero, _mm_xor_si128 (sams, in));                                \
-    __m128i dlt = _mm_andnot_si128 (_mm_or_si128 (_mm_cmpeq_epi32 (in, zero),                       \
-                    _mm_cmpeq_epi32 (sams, zero)), delta);                                          \
+                                                 _mm_or_si128 (wl, round_hi)), 10);                 \
     prev2 = prev;                                                                                   \
     prev = _mm_add_epi32 (_mm_add_epi32 (hi, in), lo);                                              \
-    w = _mm_xor_si128 (_mm_add_epi16 (_mm_xor_si128 (w, sign), dlt), sign);                         \
+    WUPD (sams, in);                                                                                \
     CLAMP;                                                                                          \
     RSTORE;                                                                                         \
     _mm_storel_epi64 ((__m128i *) bp, prev);                                                        \
@@ -608,7 +621,7 @@ __attribute__ ((noinline))
 static void decorr_stereo_single (struct decorr_pass *dpp, int32_t *buffer, int32_t sample_count)
 {
     int32_t ring [32], wts [4], *pr = ring, *bp = buffer;
-    __m128i w, delta, round, low15, one_hi, zero, wmin, wmax, prev, prev2;
+    __m128i w, delta, round_hi, low15, one_hi, zero, wmin, wmax, prev, prev2;
     int i, j, term = dpp->term;
 
     if (term == -1 || term == -2) {
@@ -616,13 +629,13 @@ static void decorr_stereo_single (struct decorr_pass *dpp, int32_t *buffer, int3
         return;
     }
 
-    w = _mm_set_epi32 (0, 0, dpp->weight_B & 0xffff, dpp->weight_A & 0xffff);
-    delta = _mm_set_epi32 (0, 0, dpp->delta, dpp->delta);
-    round = _mm_set1_epi32 (512 << 16);
+    w = _mm_set_epi32 (WLANE (0), WLANE (0), WLANE (dpp->weight_B), WLANE (dpp->weight_A));
+    delta = _mm_set_epi32 (0, 0, dpp->delta * 65536, dpp->delta * 65536);
+    round_hi = _mm_set1_epi32 (512 << 16);
     low15 = _mm_set1_epi32 (0x7fff);
     one_hi = _mm_set1_epi32 (0x10000);
-    wmin = _mm_set1_epi16 (-1024);
-    wmax = _mm_set1_epi16 (1024);
+    wmin = _mm_set1_epi32 (WLANE (-1024));
+    wmax = _mm_set1_epi32 (WLANE (1024));
     zero = _mm_setzero_si128 ();
 
     if (term >= 2 && term <= MAX_TERM) {
@@ -690,8 +703,8 @@ static void decorr_stereo_single (struct decorr_pass *dpp, int32_t *buffer, int3
     }
 
     _mm_storeu_si128 ((__m128i *) wts, w);
-    dpp->weight_A = (int16_t) wts [0];
-    dpp->weight_B = (int16_t) wts [1];
+    dpp->weight_A = wts [0] >> 16;
+    dpp->weight_B = wts [1] >> 16;
 }
 
 // Mono decorrelation in groups of up to 4 consecutive passes, one pass per SSE2 lane. Lane p
@@ -722,14 +735,10 @@ static void decorr_stereo_single (struct decorr_pass *dpp, int32_t *buffer, int3
 
 #define MONO_RR_STEP(k) do {                                                                        \
     MONO_LOADS (k)                                                                                  \
-    __m128i hi = _mm_slli_epi32 (_mm_madd_epi16 (_mm_srli_epi32 (rs, 15), w), 5);                   \
-    __m128i lo = _mm_srai_epi32 (_mm_madd_epi16 (_mm_or_si128 (_mm_and_si128 (rs, low15), one_hi),  \
-                    _mm_or_si128 (w, round)), 10);                                                  \
-    __m128i sign = _mm_cmpgt_epi32 (zero, _mm_xor_si128 (rs, in));                                  \
-    __m128i dlt = _mm_andnot_si128 (_mm_or_si128 (_mm_cmpeq_epi32 (in, zero),                       \
-                    _mm_cmpeq_epi32 (rs, zero)), delta);                                            \
+    __m128i hi = LEAN_HI (rs);                                                                      \
+    __m128i lo = LEAN_LO (rs);                                                                      \
     prev = _mm_add_epi32 (_mm_add_epi32 (hi, in), lo);                                              \
-    w = _mm_xor_si128 (_mm_add_epi16 (_mm_xor_si128 (w, sign), dlt), sign);                         \
+    WUPD (rs, in);                                                                                  \
     MONO_STORES (k)                                                                                 \
 } while (0)
 
@@ -741,15 +750,11 @@ static void decorr_stereo_single (struct decorr_pass *dpp, int32_t *buffer, int3
     __m128i cp = _mm_add_epi32 (_mm_and_si128 (prev, m_c1), _mm_and_si128 (pp, m_c2));              \
     __m128i kk = _mm_sub_epi32 (_mm_and_si128 (_mm_add_epi32 (rs, rs), m_r), cp_prev);              \
     __m128i dd = _mm_add_epi32 (_mm_add_epi32 (_mm_and_si128 (pp, m_p), kk), cp);                   \
-    __m128i hi = _mm_slli_epi32 (_mm_madd_epi16 (_mm_srai_epi32 (dd, 16), w), 5);                   \
-    __m128i lo = _mm_srai_epi32 (_mm_add_epi32 (_mm_madd_epi16 (_mm_srli_epi16 (dd, 1), w),         \
-                    round_lo), 10);                                                                 \
-    __m128i sign = _mm_cmpgt_epi32 (zero, _mm_xor_si128 (dd, in));                                  \
-    __m128i dlt = _mm_andnot_si128 (_mm_or_si128 (_mm_cmpeq_epi32 (in, zero),                       \
-                    _mm_cmpeq_epi32 (_mm_and_si128 (dd, not1), zero)), delta);                      \
+    __m128i hi = GEN_HI (dd);                                                                       \
+    __m128i lo = GEN_LO (dd);                                                                       \
     cp_prev = cp;                                                                                   \
     prev = _mm_add_epi32 (_mm_add_epi32 (hi, in), lo);                                              \
-    w = _mm_xor_si128 (_mm_add_epi16 (_mm_xor_si128 (w, sign), dlt), sign);                         \
+    WUPD (_mm_and_si128 (dd, not1), in);                                                            \
     MONO_STORES (k)                                                                                 \
 } while (0)
 
@@ -759,7 +764,7 @@ __attribute__ ((noinline))
 static void decorr_mono_group (struct decorr_pass *dpp, int npasses, int32_t *buffer, int32_t sample_count)
 {
     int32_t ring [64], terms [4], wts [4], deltas [4], ms [4] [4], *bp, *rp0, *rp1, *rp2, *rp3;
-    __m128i w, delta, round, round_lo, low15, one_hi, not1, zero, prev, prev2, cp_prev, m_p, m_c1, m_c2, m_r;
+    __m128i w, delta, himask, hi15, low15, one_lo, not1, prev, prev2, cp_prev, m_p, m_c1, m_c2, m_r;
     int i, j, p, all_ring = 1;
 
     memset (ring, 0, sizeof (ring));
@@ -810,18 +815,17 @@ static void decorr_mono_group (struct decorr_pass *dpp, int npasses, int32_t *bu
     rp2 = ring + (ms [3] [2] ? 8 - terms [2] : 0) * 4 + 2;
     rp3 = ring + (ms [3] [3] ? 8 - terms [3] : 0) * 4 + 3;
 
-    w = _mm_set_epi32 (wts [3] & 0xffff, wts [2] & 0xffff, wts [1] & 0xffff, wts [0] & 0xffff);
-    delta = _mm_loadu_si128 ((__m128i *) deltas);
+    w = _mm_set_epi32 (WLANE (wts [3]), WLANE (wts [2]), WLANE (wts [1]), WLANE (wts [0]));
+    delta = _mm_slli_epi32 (_mm_loadu_si128 ((__m128i *) deltas), 16);
     m_p = _mm_loadu_si128 ((__m128i *) ms [0]);
     m_c1 = _mm_loadu_si128 ((__m128i *) ms [1]);
     m_c2 = _mm_loadu_si128 ((__m128i *) ms [2]);
     m_r = _mm_loadu_si128 ((__m128i *) ms [3]);
-    round = _mm_set1_epi32 (512 << 16);
-    round_lo = _mm_set1_epi32 (512);
+    himask = _mm_set1_epi32 (-65536);
+    hi15 = _mm_set1_epi32 (0x7fff0000);
     low15 = _mm_set1_epi32 (0x7fff);
-    one_hi = _mm_set1_epi32 (0x10000);
+    one_lo = _mm_set1_epi32 (1);
     not1 = _mm_set1_epi32 (-2);
-    zero = _mm_setzero_si128 ();
     prev = _mm_loadu_si128 ((__m128i *) (ring + MONO_SLOT (2) * 4));
     prev2 = _mm_loadu_si128 ((__m128i *) (ring + MONO_SLOT (1) * 4));
     cp_prev = _mm_add_epi32 (_mm_and_si128 (prev2, m_c1), _mm_and_si128 (_mm_add_epi32 (prev2, prev2), m_c2));
@@ -835,7 +839,7 @@ static void decorr_mono_group (struct decorr_pass *dpp, int npasses, int32_t *bu
     _mm_storeu_si128 ((__m128i *) wts, w);
 
     for (p = 0; p < 4; ++p)
-        wts [p] = (int16_t) wts [p];
+        wts [p] >>= 16;
 
     // last samples of the skewed lanes (lane 1: last sample, lane 2: last 2, lane 3: last 3)
 
@@ -869,6 +873,12 @@ static void decorr_mono_group (struct decorr_pass *dpp, int npasses, int32_t *bu
 #ifdef __AVX2__
 #include <immintrin.h>
 
+#define QLEAN_HI(s) _mm256_slli_epi32 (_mm256_madd_epi16 (_mm256_and_si256 (_mm256_slli_epi32 (s, 1), himask), w), 5)
+#define QLEAN_LO(s) _mm256_srai_epi32 (_mm256_madd_epi16 (_mm256_or_si256 (_mm256_slli_epi32 (_mm256_and_si256 (s, low15), 16), one_lo), w), 10)
+#define QGEN_HI(d) _mm256_slli_epi32 (_mm256_madd_epi16 (_mm256_and_si256 (d, himask), w), 5)
+#define QGEN_LO(d) _mm256_srai_epi32 (_mm256_madd_epi16 (_mm256_or_si256 (_mm256_and_si256 (_mm256_slli_epi32 (d, 15), hi15), one_lo), w), 10)
+#define QWUPD(s,in) (w = _mm256_add_epi32 (w, _mm256_sign_epi32 (_mm256_sign_epi32 (delta, s), in)))
+
 // AVX2: stereo decorrelation in groups of 3 or 4 consecutive passes (positive terms or -3), with
 // pass p in lanes 2p (left) and 2p + 1 (right), and pass p one sample behind pass p - 1 (so its
 // input is the output of pass p - 1 from the previous step). A group of 3 gets a dummy fourth
@@ -896,14 +906,10 @@ static void decorr_mono_group (struct decorr_pass *dpp, int npasses, int32_t *bu
 
 #define QUAD_RR_STEP(k) do {                                                                        \
     QUAD_LOADS (k)                                                                                  \
-    __m256i hi = _mm256_slli_epi32 (_mm256_madd_epi16 (_mm256_srli_epi32 (rs, 15), w), 5);          \
-    __m256i lo = _mm256_srai_epi32 (_mm256_madd_epi16 (_mm256_or_si256 (_mm256_and_si256 (rs, low15), \
-                    one_hi), _mm256_or_si256 (w, round)), 10);                                      \
-    __m256i sign = _mm256_cmpgt_epi32 (zero, _mm256_xor_si256 (rs, in));                            \
-    __m256i dlt = _mm256_andnot_si256 (_mm256_or_si256 (_mm256_cmpeq_epi32 (in, zero),              \
-                    _mm256_cmpeq_epi32 (rs, zero)), delta);                                         \
+    __m256i hi = QLEAN_HI (rs);                                                                     \
+    __m256i lo = QLEAN_LO (rs);                                                                     \
     prev = _mm256_add_epi32 (_mm256_add_epi32 (hi, in), lo);                                        \
-    w = _mm256_xor_si256 (_mm256_add_epi16 (_mm256_xor_si256 (w, sign), dlt), sign);                \
+    QWUPD (rs, in);                                                                                 \
     QUAD_STORES (k)                                                                                 \
 } while (0)
 
@@ -913,15 +919,11 @@ static void decorr_mono_group (struct decorr_pass *dpp, int npasses, int32_t *bu
     __m256i cp = _mm256_add_epi32 (_mm256_and_si256 (prev, m_c1), _mm256_and_si256 (pp, m_c2));     \
     __m256i kk = _mm256_sub_epi32 (_mm256_and_si256 (_mm256_add_epi32 (rs, rs), m_r), cp_prev);     \
     __m256i dd = SWAP;                                                                              \
-    __m256i hi = _mm256_slli_epi32 (_mm256_madd_epi16 (_mm256_srai_epi32 (dd, 16), w), 5);          \
-    __m256i lo = _mm256_srai_epi32 (_mm256_add_epi32 (_mm256_madd_epi16 (_mm256_srli_epi16 (dd, 1), \
-                    w), round_lo), 10);                                                             \
-    __m256i sign = _mm256_cmpgt_epi32 (zero, _mm256_xor_si256 (dd, in));                            \
-    __m256i dlt = _mm256_andnot_si256 (_mm256_or_si256 (_mm256_cmpeq_epi32 (in, zero),              \
-                    _mm256_cmpeq_epi32 (_mm256_and_si256 (dd, not1), zero)), delta);                \
+    __m256i hi = QGEN_HI (dd);                                                                      \
+    __m256i lo = QGEN_LO (dd);                                                                      \
     cp_prev = cp;                                                                                   \
     prev = _mm256_add_epi32 (_mm256_add_epi32 (hi, in), lo);                                        \
-    w = _mm256_xor_si256 (_mm256_add_epi16 (_mm256_xor_si256 (w, sign), dlt), sign);                \
+    QWUPD (_mm256_and_si256 (dd, not1), in);                                                        \
     CLAMP;                                                                                          \
     QUAD_STORES (k)                                                                                 \
 } while (0)
@@ -982,7 +984,7 @@ __attribute__ ((noinline))
 static void decorr_stereo_quad (struct decorr_pass *dpp, int npasses, int32_t *buffer, int32_t sample_count)
 {
     int32_t ring [128], terms [4], wts [8], deltas [8], ms [5] [8], wlo [8], whi [8], *bp, *rp0, *rp1, *rp2, *rp3;
-    __m256i w, delta, round, round_lo, low15, one_hi, not1, zero, prev, prev2, cp_prev;
+    __m256i w, delta, himask, hi15, low15, one_lo, not1, prev, prev2, cp_prev;
     __m256i m_p, m_c1, m_c2, m_r, m_x, w_lo, w_hi;
     int i, j, p, c, all_ring = 1, any_m3 = 0;
 
@@ -1027,8 +1029,8 @@ static void decorr_stereo_quad (struct decorr_pass *dpp, int npasses, int32_t *b
             ms [2] [p * 2 + c] = (t == 17) ? -1 : 0;                    // m_c2
             ms [3] [p * 2 + c] = (t >= 2 && t <= MAX_TERM) ? -1 : 0;    // m_r
             ms [4] [p * 2 + c] = (t == -3) ? -1 : 0;                    // m_x
-            wlo [p * 2 + c] = (t == -3) ? (-1024 & 0xffff) : 0x8000;
-            whi [p * 2 + c] = (t == -3) ? 1024 : 0x7fff;
+            wlo [p * 2 + c] = WLANE ((t == -3) ? -1024 : -32768);
+            whi [p * 2 + c] = WLANE ((t == -3) ? 1024 : 32767);
         }
 
         if (!(t >= 2 && t <= MAX_TERM))
@@ -1054,10 +1056,10 @@ static void decorr_stereo_quad (struct decorr_pass *dpp, int npasses, int32_t *b
     rp3 = ring + (terms [3] >= 2 && terms [3] <= MAX_TERM ? 8 - terms [3] : 0) * 8 + 6;
 
     for (j = 0; j < 8; ++j)
-        wts [j] &= 0xffff;
+        wts [j] = WLANE (wts [j]);
 
     w = _mm256_loadu_si256 ((__m256i *) wts);
-    delta = _mm256_loadu_si256 ((__m256i *) deltas);
+    delta = _mm256_slli_epi32 (_mm256_loadu_si256 ((__m256i *) deltas), 16);
     m_p = _mm256_loadu_si256 ((__m256i *) ms [0]);
     m_c1 = _mm256_loadu_si256 ((__m256i *) ms [1]);
     m_c2 = _mm256_loadu_si256 ((__m256i *) ms [2]);
@@ -1065,12 +1067,11 @@ static void decorr_stereo_quad (struct decorr_pass *dpp, int npasses, int32_t *b
     m_x = _mm256_loadu_si256 ((__m256i *) ms [4]);
     w_lo = _mm256_loadu_si256 ((__m256i *) wlo);
     w_hi = _mm256_loadu_si256 ((__m256i *) whi);
-    round = _mm256_set1_epi32 (512 << 16);
-    round_lo = _mm256_set1_epi32 (512);
+    himask = _mm256_set1_epi32 (-65536);
+    hi15 = _mm256_set1_epi32 (0x7fff0000);
     low15 = _mm256_set1_epi32 (0x7fff);
-    one_hi = _mm256_set1_epi32 (0x10000);
+    one_lo = _mm256_set1_epi32 (1);
     not1 = _mm256_set1_epi32 (-2);
-    zero = _mm256_setzero_si256 ();
     prev = _mm256_loadu_si256 ((__m256i *) (ring + QSLOT (2) * 8));
     prev2 = _mm256_loadu_si256 ((__m256i *) (ring + QSLOT (1) * 8));
     cp_prev = _mm256_add_epi32 (_mm256_and_si256 (prev2, m_c1), _mm256_and_si256 (_mm256_add_epi32 (prev2, prev2), m_c2));
@@ -1086,7 +1087,7 @@ static void decorr_stereo_quad (struct decorr_pass *dpp, int npasses, int32_t *b
     _mm256_storeu_si256 ((__m256i *) wts, w);
 
     for (j = 0; j < 8; ++j)
-        wts [j] = (int16_t) wts [j];
+        wts [j] >>= 16;
 
     // last samples of the skewed passes (pass 1: last sample, pass 2: last 2, pass 3: last 3)
 
@@ -1151,14 +1152,10 @@ static void decorr_stereo_quad (struct decorr_pass *dpp, int npasses, int32_t *b
 
 #define OCT_RR_STEP(k) do {                                                                         \
     OCT_LOADS (k)                                                                                   \
-    __m256i hi = _mm256_slli_epi32 (_mm256_madd_epi16 (_mm256_srli_epi32 (rs, 15), w), 5);          \
-    __m256i lo = _mm256_srai_epi32 (_mm256_madd_epi16 (_mm256_or_si256 (_mm256_and_si256 (rs, low15), \
-                    one_hi), _mm256_or_si256 (w, round)), 10);                                      \
-    __m256i sign = _mm256_cmpgt_epi32 (zero, _mm256_xor_si256 (rs, in));                            \
-    __m256i dlt = _mm256_andnot_si256 (_mm256_or_si256 (_mm256_cmpeq_epi32 (in, zero),              \
-                    _mm256_cmpeq_epi32 (rs, zero)), delta);                                         \
+    __m256i hi = QLEAN_HI (rs);                                                                     \
+    __m256i lo = QLEAN_LO (rs);                                                                     \
     prev = _mm256_add_epi32 (_mm256_add_epi32 (hi, in), lo);                                        \
-    w = _mm256_xor_si256 (_mm256_add_epi16 (_mm256_xor_si256 (w, sign), dlt), sign);                \
+    QWUPD (rs, in);                                                                                 \
     OCT_STORES (k)                                                                                  \
 } while (0)
 
@@ -1168,15 +1165,11 @@ static void decorr_stereo_quad (struct decorr_pass *dpp, int npasses, int32_t *b
     __m256i cp = _mm256_add_epi32 (_mm256_and_si256 (prev, m_c1), _mm256_and_si256 (pp, m_c2));     \
     __m256i kk = _mm256_sub_epi32 (_mm256_and_si256 (_mm256_add_epi32 (rs, rs), m_r), cp_prev);     \
     __m256i dd = _mm256_add_epi32 (_mm256_add_epi32 (_mm256_and_si256 (pp, m_p), kk), cp);          \
-    __m256i hi = _mm256_slli_epi32 (_mm256_madd_epi16 (_mm256_srai_epi32 (dd, 16), w), 5);          \
-    __m256i lo = _mm256_srai_epi32 (_mm256_add_epi32 (_mm256_madd_epi16 (_mm256_srli_epi16 (dd, 1), \
-                    w), round_lo), 10);                                                             \
-    __m256i sign = _mm256_cmpgt_epi32 (zero, _mm256_xor_si256 (dd, in));                            \
-    __m256i dlt = _mm256_andnot_si256 (_mm256_or_si256 (_mm256_cmpeq_epi32 (in, zero),              \
-                    _mm256_cmpeq_epi32 (_mm256_and_si256 (dd, not1), zero)), delta);                \
+    __m256i hi = QGEN_HI (dd);                                                                      \
+    __m256i lo = QGEN_LO (dd);                                                                      \
     cp_prev = cp;                                                                                   \
     prev = _mm256_add_epi32 (_mm256_add_epi32 (hi, in), lo);                                        \
-    w = _mm256_xor_si256 (_mm256_add_epi16 (_mm256_xor_si256 (w, sign), dlt), sign);                \
+    QWUPD (_mm256_and_si256 (dd, not1), in);                                                        \
     OCT_STORES (k)                                                                                  \
 } while (0)
 
@@ -1222,7 +1215,7 @@ __attribute__ ((noinline))
 static void decorr_mono_oct (struct decorr_pass *dpp, int npasses, int32_t *buffer, int32_t sample_count)
 {
     int32_t ring [128], terms [8], wts [8], deltas [8], ms [4] [8], *bp, *rp [8];
-    __m256i w, delta, round, round_lo, low15, one_hi, not1, zero, prev, prev2, cp_prev, m_p, m_c1, m_c2, m_r, shift1;
+    __m256i w, delta, himask, hi15, low15, one_lo, not1, prev, prev2, cp_prev, m_p, m_c1, m_c2, m_r, shift1;
     int i, j, p, all_ring = 1;
 
     memset (ring, 0, sizeof (ring));
@@ -1266,21 +1259,20 @@ static void decorr_mono_oct (struct decorr_pass *dpp, int npasses, int32_t *buff
             oct_scalar (ring, p, i + p, terms [p], p ? ring [OSLOT (i + p - 1) * 8 + p - 1] : buffer [i], wts + p, deltas [p]);
 
     for (j = 0; j < 8; ++j)
-        wts [j] &= 0xffff;
+        wts [j] = WLANE (wts [j]);
 
     w = _mm256_loadu_si256 ((__m256i *) wts);
-    delta = _mm256_loadu_si256 ((__m256i *) deltas);
+    delta = _mm256_slli_epi32 (_mm256_loadu_si256 ((__m256i *) deltas), 16);
     m_p = _mm256_loadu_si256 ((__m256i *) ms [0]);
     m_c1 = _mm256_loadu_si256 ((__m256i *) ms [1]);
     m_c2 = _mm256_loadu_si256 ((__m256i *) ms [2]);
     m_r = _mm256_loadu_si256 ((__m256i *) ms [3]);
     shift1 = _mm256_set_epi32 (6, 5, 4, 3, 2, 1, 0, 0);
-    round = _mm256_set1_epi32 (512 << 16);
-    round_lo = _mm256_set1_epi32 (512);
+    himask = _mm256_set1_epi32 (-65536);
+    hi15 = _mm256_set1_epi32 (0x7fff0000);
     low15 = _mm256_set1_epi32 (0x7fff);
-    one_hi = _mm256_set1_epi32 (0x10000);
+    one_lo = _mm256_set1_epi32 (1);
     not1 = _mm256_set1_epi32 (-2);
-    zero = _mm256_setzero_si256 ();
     prev = _mm256_loadu_si256 ((__m256i *) (ring + OSLOT (6) * 8));
     prev2 = _mm256_loadu_si256 ((__m256i *) (ring + OSLOT (5) * 8));
     cp_prev = _mm256_add_epi32 (_mm256_and_si256 (prev2, m_c1), _mm256_and_si256 (_mm256_add_epi32 (prev2, prev2), m_c2));
@@ -1294,7 +1286,7 @@ static void decorr_mono_oct (struct decorr_pass *dpp, int npasses, int32_t *buff
     _mm256_storeu_si256 ((__m256i *) wts, w);
 
     for (j = 0; j < 8; ++j)
-        wts [j] = (int16_t) wts [j];
+        wts [j] >>= 16;
 
     // last samples of the skewed lanes (lane p: the last p samples)
 
@@ -1362,12 +1354,7 @@ static __inline __m256i wf_apply (__m256i w, __m256i sam)
 
 static __inline __m256i wf_update (__m256i w, __m256i delta, __m256i sam, __m256i in, __m256i act)
 {
-    const __m256i zero = _mm256_setzero_si256 ();
-    __m256i s = _mm256_srai_epi32 (_mm256_xor_si256 (sam, in), 31);
-    __m256i z = _mm256_or_si256 (_mm256_cmpeq_epi32 (sam, zero), _mm256_cmpeq_epi32 (in, zero));
-    __m256i d = _mm256_andnot_si256 (z, _mm256_and_si256 (act, delta));
-
-    return _mm256_add_epi32 (w, _mm256_sub_epi32 (_mm256_xor_si256 (d, s), s));
+    return _mm256_add_epi32 (w, _mm256_sign_epi32 (_mm256_sign_epi32 (_mm256_and_si256 (act, delta), sam), in));
 }
 
 static __inline __m256i lane_mask (unsigned bits)
@@ -2184,8 +2171,8 @@ static const short decorr_cost [] = { 115, 113, 152, 163, 153, 182, 200, 276, 31
 #endif
 #else
 #if defined(DECORR_ASM_SINGLES) && (defined(__x86_64__) || defined(_M_X64))
-static const short decorr_cost [] = { 19, 25, 29, 32, 29, 30, 24, 41, 46, 35, 46, 51,
-                                      15, 16, 22, 25, 29, 43, 40, 50, 72, 7, 5, 16, 29 };
+static const short decorr_cost [] = { 21, 28, 33, 36, 31, 35, 24, 46, 52, 38, 52, 58,
+                                      17, 18, 26, 28, 32, 49, 44, 54, 72, 7, 8, 22, 32 };
 #elif defined(DECORR_ASM_SINGLES)
 static const short decorr_cost [] = { 21, 27, 31, 34, 31, 31, 25, 41, 44, 36, 47, 51,
                                       15, 16, 25, 26, 29, 42, 41, 50, 91, 9, 4, 17, 39 };
