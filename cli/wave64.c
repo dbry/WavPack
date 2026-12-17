@@ -249,13 +249,15 @@ int ParseWave64HeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpa
             break;
         }
         else {          // just copy unknown chunks to output file
-            int bytes_to_copy = (chunk_header.ckSize + 7) & ~7L;
+            int bytes_to_copy;
             char *buff;
 
-            if (bytes_to_copy < 0 || bytes_to_copy > 4194304) {
+            if (chunk_header.ckSize < 0 || chunk_header.ckSize > 4194304) {
                 error_line ("%s is not a valid .W64 file!", infilename);
                 return WAVPACK_SOFT_ERROR;
             }
+
+            bytes_to_copy = (int)((chunk_header.ckSize + 7) & ~7L);
 
             buff = malloc (bytes_to_copy);
 
