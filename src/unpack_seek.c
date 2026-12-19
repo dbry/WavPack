@@ -48,7 +48,7 @@ int WavpackSeekSample64 (WavpackContext *wpc, int64_t sample)
     if (wpc->seek_failure)
         return FALSE;
 
-    if (wpc->total_samples == -1 || sample >= wpc->total_samples ||
+    if (sample < 0 || wpc->total_samples == -1 || sample >= wpc->total_samples ||
         !wpc->reader->can_seek (wpc->wv_in) || (wpc->open_flags & OPEN_STREAMING) ||
         (wpc->wvc_flag && !wpc->reader->can_seek (wpc->wvc_in)))
             return FALSE;
@@ -264,7 +264,7 @@ int WavpackSeekSample64 (WavpackContext *wpc, int64_t sample)
     if (samples_to_decode) {
         int num_channels = wpc->reduced_channels ? wpc->reduced_channels : wpc->config.num_channels;
 
-        buffer = (int32_t *)calloc (1, samples_to_decode * num_channels * 4);
+        buffer = (int32_t *)calloc (1, (size_t) samples_to_decode * num_channels * 4);
 
         if (buffer) {
             WavpackUnpackSamples (wpc, buffer, samples_to_decode);
