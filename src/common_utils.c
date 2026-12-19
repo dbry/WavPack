@@ -462,7 +462,9 @@ unsigned char *WavpackGetWrapperData (WavpackContext *wpc)
 
 void WavpackFreeWrapper (WavpackContext *wpc)
 {
-    wpc->trailing_wrapper_read = 0;     // allow trailing wrapper to be read again if freed
+    if (wpc) {
+        wpc->trailing_wrapper_read = 0; // allow trailing wrapper to be read again if freed
+    }
 
     if (wpc && wpc->wrapper_data) {
         free (wpc->wrapper_data);
