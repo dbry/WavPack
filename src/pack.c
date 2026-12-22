@@ -1057,6 +1057,819 @@ uint32_t SCAN_MAX_MAGNITUDE (int32_t *values, int32_t num_values);
 
 #define REPACK_SAFE_NUM_TERMS 5                 // 5 terms is always okay (and we truncate to this)
 
+// SIMD decorrelation for the encoder (lossless modes without the "extra" processing)
+//
+// As in the decoder (see unpack.c), several consecutive decorrelation passes are done at once in
+// SIMD lanes, each pass one sample behind the one before it (because each pass's input is the
+// previous pass's output). The encoder is simpler than the decoder in one way: each pass predicts
+// from its own *input* samples rather than its output, so the history of every lane is known as
+// soon as the lane's input is, and only the weights depend on the previous sample's result. This
+// also means that the cross-channel terms (-1, -2, -3) can be done in SIMD lanes like any other.
+//
+// The arithmetic is that of the MMX assembly: 16-bit weights (that wrap the same way) and the
+// prediction computed with two PMADDWDs from the low 15 bits and the high bits of "sam", which is
+// exact for any |sam| < 2^30, and also equal to apply_weight() in the C version. Each lane holds
+// its weight in the high word and the rounding constant (512) in the low word, so the weight
+// update is a 32-bit add (that wraps the weight at 16 bits by itself) and the multiplies don't
+// need the rounding added: the low part of the prediction is PMADDWD ([1, low 15 bits of sam],
+// [512, weight]) >> 10, and the high part is PMADDWD ([0, sam >> 15], [512, weight]) << 5.
+//
+// A group of passes is held in one or two vectors (SSE2: 4 lanes, AVX2: 8 lanes) of lanes, one
+// lane per pass and channel, with the passes in order (for stereo, the left and right channels
+// of a pass in adjacent lanes). In step s, pass p handles sample s - p. Two vectors give two
+// independent weight chains in each step, which helps because a step is limited by the latency of
+// that chain (the multiplies, the sign of the result, and the weight update).
+//
+// A lane with term t (1-8) predicts from the input vector of t steps earlier (the last four are
+// kept in registers, older ones in a ring, which also holds the histories at the end); terms 17
+// and 18 use the inputs of the previous two steps, and the cross-channel terms use the other
+// channel's input from this step or the previous one:
+//
+//   term -1:  left from the previous right, right from this left
+//   term -2:  left from this right, right from the previous left
+//   term -3:  both from the other channel's previous value
+//
+// The first steps of a group (when the later passes have no samples yet) and the last steps (when
+// the earlier passes are done) are done by the same code with masks: lanes without a sample take
+// their input from the pass history (so the ring is filled correctly) and don't update their
+// weights. Blocks of fewer than ENC_DECORR_MIN samples use the old pass-at-a-time code.
+//
+// The NEON version (4 lanes, like SSE2) keeps the weights as 32 bits (like the C code) and does
+// apply_weight() exactly with a widening multiply and a rounding narrowing shift, as the decoder's
+// NEON code does (see unpack.c).
+
+#if defined(__SSE2__) || defined(_M_X64)
+#define ENC_DECORR_SSE2
+#define ENC_DECORR_SIMD
+#include <emmintrin.h>
+#ifdef __SSSE3__
+#include <tmmintrin.h>
+#endif
+#ifdef __AVX2__
+#define ENC_DECORR_AVX2
+#include <immintrin.h>
+#endif
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)) && !defined(NO_ENC_DECORR_NEON)
+#define ENC_DECORR_NEON
+#define ENC_DECORR_SIMD
+#include <arm_neon.h>
+#endif
+
+// how the weights and deltas are held in the lanes (see above), and the clip limits
+
+#ifdef ENC_DECORR_NEON
+#define ENC_W(w) ((int32_t) (w))
+#define ENC_D(d) ((int32_t) (d))
+#define ENC_W_WEIGHT(x) (x)
+#define ENC_W_MIN INT32_MIN
+#define ENC_W_MAX INT32_MAX
+#else
+#define ENC_W(w) ((int32_t) (((uint32_t) (w) << 16) | 512))
+#define ENC_D(d) ((int32_t) ((uint32_t) (d) << 16))
+#define ENC_W_WEIGHT(x) ((x) >> 16)
+#define ENC_W_MIN (-32768)
+#define ENC_W_MAX 32767
+#endif
+
+#ifdef ENC_DECORR_SIMD
+
+#define ENC_DECORR_MIN 32
+#define ENC_RING 32         // (enough for the final histories of a 16-pass group)
+#define ENC_LANES 8         // ring row size (the maximum lanes per vector)
+
+#if defined(__GNUC__)
+#define ENC_NOINLINE __attribute__ ((noinline))
+#define ENC_ALIGN32 __attribute__ ((aligned (32)))
+#elif defined(_MSC_VER)
+#define ENC_NOINLINE __declspec(noinline)
+#define ENC_ALIGN32 __declspec(align(32))
+#else
+#define ENC_NOINLINE
+#define ENC_ALIGN32
+#endif
+
+typedef struct {
+    int lanes, chans, ppv, nvecs, npasses, kind;
+    int32_t m17 [2] [ENC_LANES], m18 [2] [ENC_LANES];
+    int32_t m_xp [2] [ENC_LANES], m_xc [2] [ENC_LANES], w_lo [2] [ENC_LANES], w_hi [2] [ENC_LANES];
+    int32_t w [2] [ENC_LANES], delta [2] [ENC_LANES];
+    int32_t m_lag [MAX_TERM] [2] [ENC_LANES];   // [t - 1]: lanes that read the input t steps back
+    int32_t hist [2 * ENC_LANES] [8];       // [p * chans + c] [8 + j] = input of sample j < 0
+    ENC_ALIGN32 int32_t ring [2] [ENC_RING] [ENC_LANES];
+} EncGroup;
+
+// The input history of one channel of a pass: hist [8 + j] = input of sample j (-8 <= j < 0;
+// only the ones the pass uses are needed). For terms 1-8, samples_X [k] holds the input of sample
+// (k - term) at the start of a pass (see decorr_stereo_pass()); for 17 and 18 samples_X [0] and
+// [1] hold the inputs of samples -1 and -2; for the negative terms, samples_B [0] is the previous
+// left input and samples_A [0] the previous right input.
+
+static void pass_history (struct decorr_pass *dpp, int chan, int32_t *hist)
+{
+    int32_t *samples = chan ? dpp->samples_B : dpp->samples_A;
+    int k;
+
+    memset (hist, 0, 8 * sizeof (int32_t));
+
+    if (dpp->term > MAX_TERM) {
+        hist [7] = samples [0];
+        hist [6] = samples [1];
+    }
+    else if (dpp->term > 0)
+        for (k = 1; k <= dpp->term; ++k)
+            hist [8 - k] = samples [dpp->term - k];
+    else
+        hist [7] = chan ? dpp->samples_A [0] : dpp->samples_B [0];
+}
+
+// Set up a group of passes for vectors of "lanes" lanes and "chans" channels. Lanes beyond the
+// passes given (npasses < nvecs * lanes / chans) get dummy passes (term 2, weight and delta 0)
+// that copy their input to their output. Returns the kind of group: +1 if there are negative
+// terms, +2 if some term reads more than 4 samples back.
+
+static int enc_group_setup (EncGroup *g, struct decorr_pass *dpp, int npasses, int lanes, int chans, int nvecs)
+{
+    int maxlag = 0, negative = 0, v, l, s;
+
+    memset (g, 0, sizeof (*g));
+    g->lanes = lanes;
+    g->chans = chans;
+    g->ppv = lanes / chans;
+    g->nvecs = nvecs;
+    g->npasses = npasses;
+
+    for (v = 0; v < nvecs; ++v)
+        for (l = 0; l < lanes; ++l) {
+            int p = v * g->ppv + l / chans, c = chans == 2 ? (l & 1) : 0;
+            struct decorr_pass *dp = p < npasses ? dpp + p : NULL;
+            int term = dp ? dp->term : 2;
+
+            g->w [v] [l] = ENC_W (0);               // (dummy passes: weight 0)
+            g->w_lo [v] [l] = ENC_W (ENC_W_MIN);
+            g->w_hi [v] [l] = ENC_W (ENC_W_MAX);
+
+            if (term > 0) {
+                g->m_lag [(term > MAX_TERM ? 1 : term) - 1] [v] [l] = -1;
+                g->m17 [v] [l] = term == 17 ? -1 : 0;
+                g->m18 [v] [l] = term == 18 ? -1 : 0;
+                maxlag = term > MAX_TERM ? (maxlag > 1 ? maxlag : 1) : (maxlag > term ? maxlag : term);
+            }
+            else {
+                g->m_xp [v] [l] = (term == -3 || term == (c ? -2 : -1)) ? -1 : 0;
+                g->m_xc [v] [l] = (term == (c ? -1 : -2)) ? -1 : 0;
+                g->w_lo [v] [l] = ENC_W (-1024);
+                g->w_hi [v] [l] = ENC_W (1024);
+                negative = 1;
+            }
+
+            if (dp) {
+                g->w [v] [l] = ENC_W (c ? dp->weight_B : dp->weight_A);
+                g->delta [v] [l] = ENC_D (dp->delta);
+                pass_history (dp, c, g->hist [p * chans + c]);
+            }
+        }
+
+    // the history goes in the slots of steps -8 to -1 (slot s, lane of pass p: sample s - p);
+    // the steps of the prologue store the rest
+
+    for (v = 0; v < nvecs; ++v)
+        for (s = -8; s < 0; ++s)
+            for (l = 0; l < lanes; ++l) {
+                int p = v * g->ppv + l / chans, j = s - p;
+                int32_t value = j >= -8 ? g->hist [p * chans + (chans == 2 ? (l & 1) : 0)] [8 + j] : 0;
+
+                g->ring [v] [s & (ENC_RING - 1)] [l] = value;
+            }
+
+    return g->kind = (negative ? 1 : 0) + (maxlag > 4 ? 2 : 0);
+}
+
+// Masks of the lanes of vector v whose pass p satisfies first <= p <= last, and the history
+// input of the lanes that have no sample yet in step s (into int arrays, for loading).
+
+static void enc_pass_mask (EncGroup *g, int v, int first, int last, int32_t *mask)
+{
+    int l;
+
+    for (l = 0; l < g->lanes; ++l) {
+        int p = v * g->ppv + l / g->chans;
+        mask [l] = (p >= first && p <= last) ? -1 : 0;
+    }
+}
+
+static void enc_history_input (EncGroup *g, int v, int s, int32_t *in)
+{
+    int l;
+
+    for (l = 0; l < g->lanes; ++l) {
+        int p = v * g->ppv + l / g->chans, j = s - p;
+        in [l] = (j < 0 && j >= -8) ? g->hist [p * g->chans + (g->chans == 2 ? (l & 1) : 0)] [8 + j] : 0;
+    }
+}
+
+// Store the history back after a block of n samples, in the same (unnormalized) positions as the
+// C and assembly versions; in (j) is the input of sample j of the lane (j >= n - 8).
+
+#define STORE_HISTORY(dpp, chan, in) do {                                       \
+    int32_t *samples_ = (chan) ? (dpp)->samples_B : (dpp)->samples_A;          \
+    int j_;                                                                     \
+                                                                                \
+    if ((dpp)->term > MAX_TERM) {                                               \
+        samples_ [0] = in (n - 1);                                              \
+        samples_ [1] = in (n - 2);                                              \
+    }                                                                           \
+    else if ((dpp)->term > 0)                                                   \
+        for (j_ = n - MAX_TERM; j_ < n; ++j_)                                   \
+            samples_ [(j_ + (dpp)->term) & (MAX_TERM - 1)] = in (j_);           \
+    else if (chan) {                                                            \
+        if ((dpp)->term != -2)                                                  \
+            (dpp)->samples_A [0] = in (n - 1);  /* last right (-1, -3) */       \
+    }                                                                           \
+    else if ((dpp)->term != -1)                                                 \
+        (dpp)->samples_B [0] = in (n - 1);      /* last left (-2, -3) */        \
+} while (0)
+
+static void enc_group_finish (EncGroup *g, struct decorr_pass *dpp, int32_t n)
+{
+    int p, c;
+
+    for (p = 0; p < g->npasses; ++p)
+        for (c = 0; c < g->chans; ++c) {
+            int v = p / g->ppv, l = (p % g->ppv) * g->chans + c;
+
+#define IN_LANE(jj) (g->ring [v] [((jj) + p) & (ENC_RING - 1)] [l])
+            if (c)
+                dpp [p].weight_B = ENC_W_WEIGHT (g->w [v] [l]);
+            else
+                dpp [p].weight_A = ENC_W_WEIGHT (g->w [v] [l]);
+
+            STORE_HISTORY (dpp + p, c, IN_LANE);
+#undef IN_LANE
+        }
+}
+
+// Vector operations, by width (SSE = SSE2 with 4 lanes, AVX = AVX2 with 8 lanes, NEON with 4
+// lanes), and the operations that depend on the layout (S = stereo, M = mono):
+//
+//   NEW (ptr):        the next sample (or pair) from the buffer, in the low lanes (others zero)
+//   SHIFTIN (x, r):   r shifted up by one pass (the lanes of the following pass), with the low
+//                     lanes from x
+//   CARRY (r):        the lanes of the last pass of r, in the low lanes (for the next vector)
+//   OUT (ptr, r):     store the lanes of the last pass of r
+//   MAG (x):          the OR of the lanes of the last pass of x
+//
+// and RESIDUAL (in, sam, w), the input less apply_weight (w, sam), and CLIPW (w, lo, hi).
+
+#ifdef ENC_DECORR_SSE2
+
+#define SSE_T __m128i
+#define SSE_LOAD(p) _mm_loadu_si128 ((__m128i *) (p))
+#define SSE_STORE(p,x) _mm_storeu_si128 ((__m128i *) (p), x)
+#define SSE_LOAD_A(p) _mm_load_si128 ((__m128i *) (p))
+#define SSE_STORE_A(p,x) _mm_store_si128 ((__m128i *) (p), x)
+#define SSE_AND _mm_and_si128
+#define SSE_ANDNOT _mm_andnot_si128
+#define SSE_OR _mm_or_si128
+#define SSE_XOR _mm_xor_si128
+#define SSE_ADD32 _mm_add_epi32
+#define SSE_SUB32 _mm_sub_epi32
+#define SSE_SRAI32 _mm_srai_epi32
+#define SSE_SLLI32 _mm_slli_epi32
+#define SSE_MADD16 _mm_madd_epi16
+#define SSE_CMPEQ32 _mm_cmpeq_epi32
+#define SSE_MIN16 _mm_min_epi16
+#define SSE_MAX16 _mm_max_epi16
+#define SSE_SET1 _mm_set1_epi32
+#define SSE_ZERO _mm_setzero_si128 ()
+#define SSE_SWAP(x) _mm_shuffle_epi32 (x, _MM_SHUFFLE (2, 3, 0, 1))
+#define SSE_CLIPW(w,lo,hi) _mm_min_epi16 (_mm_max_epi16 (w, lo), hi)
+#define SSE_TOP(x) _mm_cvtsi128_si32 (_mm_srli_si128 (x, 12))
+#ifdef __SSSE3__
+#define SSE_SIGN32 _mm_sign_epi32
+#endif
+
+#define SSE_S_NEW(p) _mm_loadl_epi64 ((__m128i *) (p))
+#define SSE_S_SHIFTIN(x,r) _mm_unpacklo_epi64 (x, r)
+#define SSE_S_CARRY(r) _mm_unpackhi_epi64 (r, r)
+#define SSE_S_OUT(p,r) _mm_storel_epi64 ((__m128i *) (p), _mm_unpackhi_epi64 (r, r))
+
+#define SSE_M_NEW(p) _mm_cvtsi32_si128 (*(p))
+#define SSE_M_SHIFTIN(x,r) _mm_or_si128 (_mm_slli_si128 (r, 4), x)
+#define SSE_M_CARRY(r) _mm_srli_si128 (r, 12)
+#define SSE_M_OUT(p,r) (*(p) = SSE_TOP (r))
+#define SSE_M_MAG(x) SSE_TOP (x)
+#define SSE_S_MAG(x) (SSE_TOP (x) | (uint32_t) _mm_cvtsi128_si32 (_mm_srli_si128 (x, 8)))
+
+#ifdef ENC_DECORR_AVX2
+#define AVX_T __m256i
+#define AVX_LOAD(p) _mm256_loadu_si256 ((__m256i *) (p))
+#define AVX_STORE(p,x) _mm256_storeu_si256 ((__m256i *) (p), x)
+#define AVX_LOAD_A(p) _mm256_load_si256 ((__m256i *) (p))
+#define AVX_STORE_A(p,x) _mm256_store_si256 ((__m256i *) (p), x)
+#define AVX_AND _mm256_and_si256
+#define AVX_ANDNOT _mm256_andnot_si256
+#define AVX_OR _mm256_or_si256
+#define AVX_XOR _mm256_xor_si256
+#define AVX_ADD32 _mm256_add_epi32
+#define AVX_SUB32 _mm256_sub_epi32
+#define AVX_SRAI32 _mm256_srai_epi32
+#define AVX_SLLI32 _mm256_slli_epi32
+#define AVX_MADD16 _mm256_madd_epi16
+#define AVX_CMPEQ32 _mm256_cmpeq_epi32
+#define AVX_MIN16 _mm256_min_epi16
+#define AVX_MAX16 _mm256_max_epi16
+#define AVX_SET1 _mm256_set1_epi32
+#define AVX_ZERO _mm256_setzero_si256 ()
+#define AVX_SWAP(x) _mm256_shuffle_epi32 (x, _MM_SHUFFLE (2, 3, 0, 1))
+#define AVX_CLIPW(w,lo,hi) _mm256_min_epi16 (_mm256_max_epi16 (w, lo), hi)
+#define AVX_TOP(x) _mm_cvtsi128_si32 (_mm_srli_si128 (_mm256_extracti128_si256 (x, 1), 12))
+#define AVX_SIGN32 _mm256_sign_epi32
+
+#define AVX_S_NEW(p) _mm256_castsi128_si256 (_mm_loadl_epi64 ((__m128i *) (p)))
+#define AVX_S_SHIFTIN(x,r) _mm256_blend_epi32 (_mm256_permutevar8x32_epi32 (r, up_idx), x, 0x03)
+#define AVX_S_CARRY(r) _mm256_permutevar8x32_epi32 (r, top_idx)
+#define AVX_S_OUT(p,r) _mm_storel_epi64 ((__m128i *) (p), _mm_unpackhi_epi64 (_mm256_extracti128_si256 (r, 1), \
+                                                                           _mm256_extracti128_si256 (r, 1)))
+
+#define AVX_M_NEW(p) _mm256_castsi128_si256 (_mm_cvtsi32_si128 (*(p)))
+#define AVX_M_SHIFTIN(x,r) _mm256_blend_epi32 (_mm256_permutevar8x32_epi32 (r, up_idx), x, 0x01)
+#define AVX_M_CARRY(r) _mm256_permutevar8x32_epi32 (r, top_idx)
+#define AVX_M_OUT(p,r) (*(p) = AVX_TOP (r))
+#define AVX_M_MAG(x) AVX_TOP (x)
+#define AVX_S_MAG(x) (AVX_TOP (x) | (uint32_t) _mm_cvtsi128_si32 (_mm_srli_si128 (_mm256_extracti128_si256 (x, 1), 8)))
+#endif
+
+// the prediction (apply_weight) with PMADDWD: see above (the low and high parts)
+
+#define SSE_RESIDUAL(in,sam,w) SSE_SUB32 (SSE_SUB32 (in, SSE_SRAI32 (SSE_MADD16 (SSE_OR (SSE_SLLI32 (SSE_AND (sam, low15), 16), one_lo), w), 10)), \
+                                         SSE_SLLI32 (SSE_MADD16 (SSE_AND (SSE_SLLI32 (sam, 1), himask), w), 5))
+#ifdef ENC_DECORR_AVX2
+#define AVX_RESIDUAL(in,sam,w) AVX_SUB32 (AVX_SUB32 (in, AVX_SRAI32 (AVX_MADD16 (AVX_OR (AVX_SLLI32 (AVX_AND (sam, low15), 16), one_lo), w), 10)), \
+                                         AVX_SLLI32 (AVX_MADD16 (AVX_AND (AVX_SLLI32 (sam, 1), himask), w), 5))
+#endif
+#define SSE_CONSTS_V
+#define AVX_CONSTS_V
+#define SSE_VOID_V
+#define AVX_VOID_V
+#define SSE_CONSTS __m128i low15 = SSE_SET1 (0x7fff), one_lo = SSE_SET1 (1), himask = SSE_SET1 (-65536);
+#ifdef ENC_DECORR_AVX2
+#define AVX_CONSTS __m256i low15 = AVX_SET1 (0x7fff), one_lo = AVX_SET1 (1), himask = AVX_SET1 (-65536);
+#endif
+
+#endif  // ENC_DECORR_SSE2
+
+#ifdef ENC_DECORR_NEON
+#define NEON_T int32x4_t
+#define NEON_LOAD(p) vld1q_s32 ((const int32_t *) (p))
+#define NEON_STORE(p,x) vst1q_s32 ((int32_t *) (p), x)
+#define NEON_LOAD_A NEON_LOAD
+#define NEON_STORE_A NEON_STORE
+#define NEON_AND vandq_s32
+#define NEON_ANDNOT(a,b) vbicq_s32 (b, a)
+#define NEON_OR vorrq_s32
+#define NEON_XOR veorq_s32
+#define NEON_ADD32 vaddq_s32
+#define NEON_SUB32 vsubq_s32
+#define NEON_SRAI32 vshrq_n_s32
+#define NEON_SLLI32 vshlq_n_s32
+#define NEON_SET1 vdupq_n_s32
+#define NEON_ZERO vdupq_n_s32 (0)
+#define NEON_SWAP vrev64q_s32
+#define NEON_TOP(x) vgetq_lane_s32 (x, 3)
+#define NEON_CLIPW(w,lo,hi) vminq_s32 (vmaxq_s32 (w, lo), hi)
+#define NEON_CONSTS
+
+// NEW puts the new sample (or pair) in the top lanes, where VEXT takes it from, and then the
+// vector to shift up can also be the previous vector itself (so CARRY does nothing)
+
+#define NEON_S_NEW(p) vcombine_s32 (vld1_s32 (p), vld1_s32 (p))
+#define NEON_S_SHIFTIN(x,r) vextq_s32 (x, r, 2)
+#define NEON_S_CARRY(r) (r)
+#define NEON_S_OUT(p,r) vst1_s32 (p, vget_high_s32 (r))
+#define NEON_S_MAG(x) ((uint32_t) vgetq_lane_s32 (x, 2) | (uint32_t) vgetq_lane_s32 (x, 3))
+
+#define NEON_M_NEW(p) vld1q_dup_s32 (p)
+#define NEON_M_SHIFTIN(x,r) vextq_s32 (x, r, 3)
+#define NEON_M_CARRY(r) (r)
+#define NEON_M_OUT(p,r) vst1q_lane_s32 (p, r, 3)
+#define NEON_M_MAG(x) NEON_TOP (x)
+
+static __inline int32x4_t neon_enc_residual (int32x4_t in, int32x4_t sam, int32x4_t w)
+{
+#ifdef __aarch64__
+    return vsubq_s32 (in, vrshrn_high_n_s64 (vrshrn_n_s64 (vmull_s32 (vget_low_s32 (w), vget_low_s32 (sam)), 10),
+                                             vmull_high_s32 (w, sam), 10));
+#else
+    return vsubq_s32 (in, vcombine_s32 (vrshrn_n_s64 (vmull_s32 (vget_low_s32 (w), vget_low_s32 (sam)), 10),
+                                        vrshrn_n_s64 (vmull_s32 (vget_high_s32 (w), vget_high_s32 (sam)), 10)));
+#endif
+}
+
+#define NEON_RESIDUAL neon_enc_residual
+#endif  // ENC_DECORR_NEON
+
+// The value each lane predicts from ("sam"). The inputs of the last four steps are kept in
+// registers (prev1 to prev4); with LAGS8, the inputs of steps 5 to 8 back are loaded from the
+// ring (whole rows, which are forwarded from the stores without delay, unlike narrower loads or
+// gathers, which would put the ring on the critical path). Terms 17 and 18 are computed from the
+// previous two inputs, and (SAM_NEG) the negative terms from the other channel's input of the
+// previous step or this one.
+
+#define LAGS4(W,v,SI) W##_OR (W##_OR (W##_AND (prev1_##v, m_lag_##v [0]), W##_AND (prev2_##v, m_lag_##v [1])), \
+                              W##_OR (W##_AND (prev3_##v, m_lag_##v [2]), W##_AND (prev4_##v, m_lag_##v [3])))
+#define ROW(W,v,SI,t) W##_AND (W##_LOAD_A (ring_##v + (((SI) - (t)) & (ENC_RING - 1)) * ENC_LANES), m_lag_##v [(t) - 1])
+#define LAGS4_RING 0        // (whether the main loop must store each input in the ring)
+#define LAGS8_RING 1
+#define LAGS8(W,v,SI) W##_OR (LAGS4 (W, v, SI), W##_OR (W##_OR (ROW (W, v, SI, 5), ROW (W, v, SI, 6)), \
+                                                        W##_OR (ROW (W, v, SI, 7), ROW (W, v, SI, 8))))
+
+// (NEON has a bitwise select, so each lag takes one operation; the masks don't overlap, so this
+// gives the same as above)
+
+#ifdef ENC_DECORR_NEON
+#undef LAGS4
+#undef LAGS8
+#define NLAG(v,t,x,rest) vbslq_s32 (vreinterpretq_u32_s32 (m_lag_##v [(t) - 1]), x, rest)
+#define NROW(v,SI,t) vld1q_s32 (ring_##v + (((SI) - (t)) & (ENC_RING - 1)) * ENC_LANES)
+#define LAGS4(W,v,SI) NLAG (v, 1, prev1_##v, NLAG (v, 2, prev2_##v, NLAG (v, 3, prev3_##v, vandq_s32 (prev4_##v, m_lag_##v [3]))))
+#define LAGS8(W,v,SI) NLAG (v, 1, prev1_##v, NLAG (v, 2, prev2_##v, NLAG (v, 3, prev3_##v, NLAG (v, 4, prev4_##v,   \
+                      NLAG (v, 5, NROW (v, SI, 5), NLAG (v, 6, NROW (v, SI, 6), NLAG (v, 7, NROW (v, SI, 7),           \
+                      vandq_s32 (NROW (v, SI, 8), m_lag_##v [7]))))))))
+#endif
+
+#define SAM_GEN(W,v,in,rv) (sam = (rv), dd = W##_SUB32 (sam, prev2_##v),                                \
+    W##_ADD32 (sam, W##_ADD32 (W##_AND (dd, m17_##v), W##_AND (W##_SRAI32 (dd, 1), m18_##v))))
+#ifdef ENC_DECORR_NEON     // (one shift by lane: 0 for term 17, -1 (right) for 18, 32 (giving 0) for the rest)
+#undef SAM_GEN
+#define SAM_GEN(W,v,in,rv) (sam = (rv), dd = vsubq_s32 (sam, prev2_##v), vaddq_s32 (sam, vshlq_s32 (dd, sh1718_##v)))
+#define SH1718(v) int32x4_t sh1718_##v = vbslq_s32 (vreinterpretq_u32_s32 (m17_##v), vdupq_n_s32 (0),            \
+                  vbslq_s32 (vreinterpretq_u32_s32 (m18_##v), vdupq_n_s32 (-1), vdupq_n_s32 (32)));
+#define NEON_CONSTS_V SH1718 (0) SH1718 (1)
+#define NEON_VOID_V (void) sh1718_1;
+#endif
+#define SAM_NEG(W,v,in,rv) SAM_GEN (W, v, in, W##_OR (rv, W##_OR (W##_AND (W##_SWAP (prev1_##v), m_xp_##v), \
+                                                                      W##_AND (W##_SWAP (in), m_xc_##v))))
+
+#define CLIP_NONE(W,v) ((void) 0)
+#define CLIP_W(W,v) (w_##v = W##_CLIPW (w_##v, w_lo_##v, w_hi_##v))
+
+// The weight update (update_weight() in the C code): the weight changes by +delta if sam and the
+// result have the same sign, by -delta if they don't, and not at all if either is zero (DLT holds
+// delta << 16, for the high word). With SSSE3 (PSIGND), that's delta "signed" by sam (which
+// doesn't depend on the weight) and then by the result, which takes only two operations after the
+// result; with only SSE2 it takes a few more. With NEON, the two possible new weights (w + d and
+// w - d, where d is delta signed by sam) are computed before the result, which then only selects.
+
+#if defined(ENC_DECORR_NEON)
+#define WEIGHT_UPDATE(W,v,DLT) do {                                                                 \
+    int32x4_t d = vandq_s32 (vbslq_s32 (vcltq_s32 (sam, zero), vnegq_s32 (DLT), DLT),               \
+                             vreinterpretq_s32_u32 (vtstq_s32 (sam, sam)));                         \
+    w_##v = vbslq_s32 (vcltq_s32 (res_##v, zero), vsubq_s32 (w_##v, d),                             \
+                       vbslq_s32 (vcgtq_s32 (res_##v, zero), vaddq_s32 (w_##v, d), w_##v));         \
+} while (0)
+#elif defined(__SSSE3__)
+#define WEIGHT_UPDATE(W,v,DLT) do {                                                                 \
+    W##_T dsam = W##_SIGN32 (DLT, sam);                                                             \
+    w_##v = W##_ADD32 (w_##v, W##_SIGN32 (dsam, res_##v));                                          \
+} while (0)
+#else
+#define WEIGHT_UPDATE(W,v,DLT) do {                                                                 \
+    W##_T sign = W##_SRAI32 (W##_XOR (sam, res_##v), 31);                                           \
+    W##_T dlt = W##_ANDNOT (W##_CMPEQ32 (res_##v, zero), W##_ANDNOT (W##_CMPEQ32 (sam, zero), DLT)); \
+    w_##v = W##_ADD32 (w_##v, W##_SUB32 (W##_XOR (dlt, sign), sign));                               \
+} while (0)
+#endif
+
+// one vector of one step (SI is the ring slot, DLT the deltas of the lanes that are updated)
+
+#define VEC_STEP(W,v,SI,LAGS,SAMS,CLIP,DLT,ST) do {                                                 \
+    W##_T in = in_##v, sam, dd;                                                                     \
+                                                                                                    \
+    if (ST)                                                                                         \
+        W##_STORE_A (ring_##v + (SI) * ENC_LANES, in);                                              \
+    sam = SAMS (W, v, in, LAGS (W, v, SI));                                                         \
+    res_##v = W##_RESIDUAL (in, sam, w_##v);                                                        \
+    WEIGHT_UPDATE (W, v, DLT);                                                                      \
+    CLIP (W, v);                                                                                    \
+    prev4_##v = prev3_##v;                                                                          \
+    prev3_##v = prev2_##v;                                                                          \
+    prev2_##v = prev1_##v;                                                                          \
+    prev1_##v = in;                                                                                 \
+    (void) dd;                                                                                      \
+} while (0)
+
+// the inputs of a step: vector 0 gets the next sample (X) for its first pass and the previous
+// results of its passes shifted up by one pass, vector 1 the previous results of its passes and
+// of the last pass of vector 0
+
+#define INPUTS_1(W,C,X) (in_0 = W##_##C##_SHIFTIN (X, res_0))
+#define INPUTS_2(W,C,X) (in_1 = W##_##C##_SHIFTIN (W##_##C##_CARRY (res_0), res_1), in_0 = W##_##C##_SHIFTIN (X, res_0))
+
+#define STEP_1(W,SI,LAGS,SAMS,CLIP,D0,D1,ST) VEC_STEP (W, 0, SI, LAGS, SAMS, CLIP, D0, ST)
+#define STEP_2(W,SI,LAGS,SAMS,CLIP,D0,D1,ST) do {                                                   \
+    VEC_STEP (W, 0, SI, LAGS, SAMS, CLIP, D0, ST);                                                  \
+    VEC_STEP (W, 1, SI, LAGS, SAMS, CLIP, D1, ST);                                                  \
+} while (0)
+
+#define OUT_1 res_0
+#define OUT_2 res_1
+#define CH_S 2
+#define CH_M 1
+
+// The kernel for a group: W = width (SSE/AVX), C = layout (S/M), V = vectors (1 or 2), LAGS,
+// SAMS and CLIP as above. Returns the magnitude of the outputs (as scan_max_magnitude() would,
+// from the last pass's lane or, for stereo, two lanes).
+
+#define DEFINE_GROUP(NAME,W,C,V,LAGS,SAMS,CLIP)                                                     \
+static ENC_NOINLINE uint32_t NAME (EncGroup *g, int32_t *buffer, int32_t n)                         \
+{                                                                                                   \
+    W##_CONSTS                                                                                      \
+    W##_T zero = W##_ZERO, res_0 = zero, res_1 = zero, in_0 = zero, in_1 = zero, mag = zero;       \
+    W##_T w_0 = W##_LOAD (g->w [0]), w_1 = W##_LOAD (g->w [V - 1]);                                 \
+    W##_T delta_0 = W##_LOAD (g->delta [0]), delta_1 = W##_LOAD (g->delta [V - 1]);                 \
+    W##_T m17_0 = W##_LOAD (g->m17 [0]), m17_1 = W##_LOAD (g->m17 [V - 1]);                         \
+    W##_T m18_0 = W##_LOAD (g->m18 [0]), m18_1 = W##_LOAD (g->m18 [V - 1]);                         \
+    W##_T m_xp_0 = W##_LOAD (g->m_xp [0]), m_xp_1 = W##_LOAD (g->m_xp [V - 1]);                     \
+    W##_T m_xc_0 = W##_LOAD (g->m_xc [0]), m_xc_1 = W##_LOAD (g->m_xc [V - 1]);                     \
+    W##_T w_lo_0 = W##_LOAD (g->w_lo [0]), w_lo_1 = W##_LOAD (g->w_lo [V - 1]);                     \
+    W##_T w_hi_0 = W##_LOAD (g->w_hi [0]), w_hi_1 = W##_LOAD (g->w_hi [V - 1]);                     \
+    W##_T m_lag_0 [MAX_TERM], m_lag_1 [MAX_TERM];                                                   \
+    int32_t *ring_0 = g->ring [0] [0], *ring_1 = g->ring [V - 1] [0];                               \
+    W##_T prev1_0 = W##_LOAD_A (g->ring [0] [ENC_RING - 1]), prev2_0 = W##_LOAD_A (g->ring [0] [ENC_RING - 2]); \
+    W##_T prev3_0 = W##_LOAD_A (g->ring [0] [ENC_RING - 3]), prev4_0 = W##_LOAD_A (g->ring [0] [ENC_RING - 4]); \
+    W##_T prev1_1 = W##_LOAD_A (g->ring [V - 1] [ENC_RING - 1]), prev2_1 = W##_LOAD_A (g->ring [V - 1] [ENC_RING - 2]); \
+    W##_T prev3_1 = W##_LOAD_A (g->ring [V - 1] [ENC_RING - 3]), prev4_1 = W##_LOAD_A (g->ring [V - 1] [ENC_RING - 4]); \
+    int32_t s, t, last = g->ppv * V - 1, mtemp [ENC_LANES];                                         \
+    ENC_PERM_INDEXES_##W##_##C                                                                      \
+    W##_CONSTS_V                                                                                    \
+                                                                                                    \
+    for (t = 0; t < MAX_TERM; ++t) {                                                                \
+        m_lag_0 [t] = W##_LOAD (g->m_lag [t] [0]);                                                  \
+        m_lag_1 [t] = W##_LOAD (g->m_lag [t] [V - 1]);                                              \
+    }                                                                                               \
+                                                                                                    \
+    /* prologue: steps 0 to last - 1, where pass p > s has no sample yet */                         \
+                                                                                                    \
+    for (s = 0; s < last; ++s) {                                                                    \
+        int32_t hin [ENC_LANES];                                                                    \
+        W##_T o;                                                                                    \
+                                                                                                    \
+        INPUTS_##V (W, C, W##_##C##_NEW (buffer + s * CH_##C));                                     \
+        enc_pass_mask (g, 0, s + 1, last, mtemp); enc_history_input (g, 0, s, hin);                 \
+        o = W##_LOAD (mtemp);                                                                       \
+        in_0 = W##_OR (W##_ANDNOT (o, in_0), W##_AND (o, W##_LOAD (hin)));                          \
+        enc_pass_mask (g, V - 1, s + 1, last, mtemp); enc_history_input (g, V - 1, s, hin);         \
+        o = W##_LOAD (mtemp);                                                                       \
+        in_1 = W##_OR (W##_ANDNOT (o, in_1), W##_AND (o, W##_LOAD (hin)));                          \
+        enc_pass_mask (g, 0, 0, s, mtemp);                                                          \
+        o = W##_LOAD (mtemp);                                                                       \
+        enc_pass_mask (g, V - 1, 0, s, mtemp);                                                      \
+        STEP_##V (W, s & (ENC_RING - 1), LAGS, SAMS, CLIP, W##_AND (o, delta_0), W##_AND (W##_LOAD (mtemp), delta_1), 1); \
+    }                                                                                               \
+                                                                                                    \
+    /* main loop: steps last to n - 1 (all lanes active; the output of the last pass is for     \
+       sample s - last) */                                                                          \
+                                                                                                    \
+    for (; s < n - MAX_TERM; ++s) {                                                                 \
+        INPUTS_##V (W, C, W##_##C##_NEW (buffer + s * CH_##C));                                     \
+        STEP_##V (W, s & (ENC_RING - 1), LAGS, SAMS, CLIP, delta_0, delta_1, LAGS##_RING);          \
+        W##_##C##_OUT (buffer + (s - last) * CH_##C, OUT_##V);                                      \
+        mag = W##_OR (mag, W##_XOR (OUT_##V, W##_SRAI32 (OUT_##V, 31)));                            \
+    }                                                                                               \
+                                                                                                    \
+    for (; s < n; ++s) {    /* (the last steps store the histories) */                              \
+        INPUTS_##V (W, C, W##_##C##_NEW (buffer + s * CH_##C));                                     \
+        STEP_##V (W, s & (ENC_RING - 1), LAGS, SAMS, CLIP, delta_0, delta_1, 1);                    \
+        W##_##C##_OUT (buffer + (s - last) * CH_##C, OUT_##V);                                      \
+        mag = W##_OR (mag, W##_XOR (OUT_##V, W##_SRAI32 (OUT_##V, 31)));                            \
+    }                                                                                               \
+                                                                                                    \
+    /* epilogue: steps n to n + last - 1, where pass p < s - n + 1 is done */                       \
+                                                                                                    \
+    for (; s < n + last; ++s) {                                                                     \
+        W##_T a;                                                                                    \
+                                                                                                    \
+        INPUTS_##V (W, C, zero);                                                                    \
+        enc_pass_mask (g, 0, s - n + 1, last, mtemp);                                               \
+        a = W##_LOAD (mtemp);                                                                       \
+        enc_pass_mask (g, V - 1, s - n + 1, last, mtemp);                                           \
+        STEP_##V (W, s & (ENC_RING - 1), LAGS, SAMS, CLIP, W##_AND (a, delta_0), W##_AND (W##_LOAD (mtemp), delta_1), 1); \
+        W##_##C##_OUT (buffer + (s - last) * CH_##C, OUT_##V);                                      \
+        mag = W##_OR (mag, W##_XOR (OUT_##V, W##_SRAI32 (OUT_##V, 31)));                            \
+    }                                                                                               \
+                                                                                                    \
+    W##_STORE (g->w [0], w_0);                                                                      \
+                                                                                                    \
+    if (V > 1)                                                                                      \
+        W##_STORE (g->w [1], w_1);                                                                  \
+                                                                                                    \
+    (void) in_1; (void) res_1; (void) prev1_1; (void) prev2_1; (void) prev3_1; (void) prev4_1;      \
+    (void) ring_1; (void) m17_1; (void) m18_1; (void) m_xp_0; (void) m_xp_1; (void) m_xc_0;         \
+    (void) m_xc_1; (void) w_lo_0; (void) w_lo_1; (void) w_hi_0; (void) w_hi_1; (void) delta_1;      \
+    (void) w_1; (void) m_lag_1; W##_VOID_V                                                          \
+    return (uint32_t) W##_##C##_MAG (mag);                                                          \
+}
+
+#define ENC_PERM_INDEXES_SSE_S
+#define ENC_PERM_INDEXES_NEON_S
+#define ENC_PERM_INDEXES_NEON_M
+#define ENC_PERM_INDEXES_SSE_M
+#define ENC_PERM_INDEXES_AVX_S __m256i up_idx = _mm256_set_epi32 (5, 4, 3, 2, 1, 0, 0, 0), top_idx = _mm256_set_epi32 (7, 6, 7, 6, 7, 6, 7, 6); (void) top_idx;
+#define ENC_PERM_INDEXES_AVX_M __m256i up_idx = _mm256_set_epi32 (6, 5, 4, 3, 2, 1, 0, 0), top_idx = _mm256_set1_epi32 (7); (void) top_idx;
+
+// The kernels: with AVX2 only AVX2 kernels are used (smaller groups are padded with dummy
+// passes); names are width_layout_kind_vectors, where the kind is gen (no negative terms), neg
+// (some negative terms), and "8" when some term reads more than 4 inputs back.
+
+typedef uint32_t (*EncGroupFunc) (EncGroup *g, int32_t *buffer, int32_t n);
+
+#ifdef ENC_DECORR_AVX2
+DEFINE_GROUP (avx_stereo_gen_1, AVX, S, 1, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (avx_stereo_neg_1, AVX, S, 1, LAGS4, SAM_NEG, CLIP_W)
+DEFINE_GROUP (avx_stereo_gen8_1, AVX, S, 1, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (avx_stereo_neg8_1, AVX, S, 1, LAGS8, SAM_NEG, CLIP_W)
+DEFINE_GROUP (avx_stereo_gen_2, AVX, S, 2, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (avx_stereo_neg_2, AVX, S, 2, LAGS4, SAM_NEG, CLIP_W)
+DEFINE_GROUP (avx_stereo_gen8_2, AVX, S, 2, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (avx_stereo_neg8_2, AVX, S, 2, LAGS8, SAM_NEG, CLIP_W)
+DEFINE_GROUP (avx_mono_gen_1, AVX, M, 1, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (avx_mono_gen8_1, AVX, M, 1, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (avx_mono_gen_2, AVX, M, 2, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (avx_mono_gen8_2, AVX, M, 2, LAGS8, SAM_GEN, CLIP_NONE)
+
+static const EncGroupFunc enc_funcs [2] [2] [4] = {     // [stereo] [vectors - 1] [kind]
+    { { avx_mono_gen_1, avx_mono_gen_1, avx_mono_gen8_1, avx_mono_gen8_1 },
+      { avx_mono_gen_2, avx_mono_gen_2, avx_mono_gen8_2, avx_mono_gen8_2 } },
+    { { avx_stereo_gen_1, avx_stereo_neg_1, avx_stereo_gen8_1, avx_stereo_neg8_1 },
+      { avx_stereo_gen_2, avx_stereo_neg_2, avx_stereo_gen8_2, avx_stereo_neg8_2 } }
+};
+
+#define ENC_GROUP_LANES 8
+#elif defined(ENC_DECORR_NEON)
+DEFINE_GROUP (neon_stereo_gen_1, NEON, S, 1, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (neon_stereo_neg_1, NEON, S, 1, LAGS4, SAM_NEG, CLIP_W)
+DEFINE_GROUP (neon_stereo_gen8_1, NEON, S, 1, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (neon_stereo_neg8_1, NEON, S, 1, LAGS8, SAM_NEG, CLIP_W)
+DEFINE_GROUP (neon_stereo_gen_2, NEON, S, 2, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (neon_stereo_neg_2, NEON, S, 2, LAGS4, SAM_NEG, CLIP_W)
+DEFINE_GROUP (neon_stereo_gen8_2, NEON, S, 2, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (neon_stereo_neg8_2, NEON, S, 2, LAGS8, SAM_NEG, CLIP_W)
+DEFINE_GROUP (neon_mono_gen_1, NEON, M, 1, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (neon_mono_gen8_1, NEON, M, 1, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (neon_mono_gen_2, NEON, M, 2, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (neon_mono_gen8_2, NEON, M, 2, LAGS8, SAM_GEN, CLIP_NONE)
+
+static const EncGroupFunc enc_funcs [2] [2] [4] = {     // [stereo] [vectors - 1] [kind]
+    { { neon_mono_gen_1, neon_mono_gen_1, neon_mono_gen8_1, neon_mono_gen8_1 },
+      { neon_mono_gen_2, neon_mono_gen_2, neon_mono_gen8_2, neon_mono_gen8_2 } },
+    { { neon_stereo_gen_1, neon_stereo_neg_1, neon_stereo_gen8_1, neon_stereo_neg8_1 },
+      { neon_stereo_gen_2, neon_stereo_neg_2, neon_stereo_gen8_2, neon_stereo_neg8_2 } }
+};
+
+#define ENC_GROUP_LANES 4
+#else
+DEFINE_GROUP (sse_stereo_gen_1, SSE, S, 1, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (sse_stereo_neg_1, SSE, S, 1, LAGS4, SAM_NEG, CLIP_W)
+DEFINE_GROUP (sse_stereo_gen8_1, SSE, S, 1, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (sse_stereo_neg8_1, SSE, S, 1, LAGS8, SAM_NEG, CLIP_W)
+DEFINE_GROUP (sse_stereo_gen_2, SSE, S, 2, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (sse_stereo_neg_2, SSE, S, 2, LAGS4, SAM_NEG, CLIP_W)
+DEFINE_GROUP (sse_stereo_gen8_2, SSE, S, 2, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (sse_stereo_neg8_2, SSE, S, 2, LAGS8, SAM_NEG, CLIP_W)
+DEFINE_GROUP (sse_mono_gen_1, SSE, M, 1, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (sse_mono_gen8_1, SSE, M, 1, LAGS8, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (sse_mono_gen_2, SSE, M, 2, LAGS4, SAM_GEN, CLIP_NONE)
+DEFINE_GROUP (sse_mono_gen8_2, SSE, M, 2, LAGS8, SAM_GEN, CLIP_NONE)
+
+static const EncGroupFunc enc_funcs [2] [2] [4] = {     // [stereo] [vectors - 1] [kind]
+    { { sse_mono_gen_1, sse_mono_gen_1, sse_mono_gen8_1, sse_mono_gen8_1 },
+      { sse_mono_gen_2, sse_mono_gen_2, sse_mono_gen8_2, sse_mono_gen8_2 } },
+    { { sse_stereo_gen_1, sse_stereo_neg_1, sse_stereo_gen8_1, sse_stereo_neg8_1 },
+      { sse_stereo_gen_2, sse_stereo_neg_2, sse_stereo_gen8_2, sse_stereo_neg8_2 } }
+};
+
+#define ENC_GROUP_LANES 4
+#endif
+
+// do npasses passes as a group of nvecs vectors; returns the magnitude of the outputs
+
+static uint32_t decorr_group_enc (struct decorr_pass *dpp, int npasses, int32_t *buffer, int32_t n, int chans, int nvecs)
+{
+    EncGroup g;
+    uint32_t mag;
+    int kind = enc_group_setup (&g, dpp, npasses, ENC_GROUP_LANES, chans, nvecs);
+
+    mag = enc_funcs [chans == 2] [nvecs - 1] [kind] (&g, buffer, n);
+    enc_group_finish (&g, dpp, n);
+    return mag;
+}
+
+// For the "extra" modes: do the nterms passes of a block (in place) as SIMD groups of up to two
+// vectors each (with no minimum group size). The block must have at least ENC_DECORR_MIN samples.
+
+void decorr_passes_simd (struct decorr_pass *dpp, int nterms, int32_t *buffer, int32_t sample_count, int chans)
+{
+    int max_group = ENC_GROUP_LANES * 2 / chans;
+
+    while (nterms) {
+        int n = nterms < max_group ? nterms : max_group;
+
+        decorr_group_enc (dpp, n, buffer, sample_count, chans, n > max_group / 2 ? 2 : 1);
+        nterms -= n;
+        dpp += n;
+    }
+}
+
+#endif
+
+// Do all the stereo decorrelation passes of a block (in place). With AVX2, groups of up to 8
+// passes in two vectors, or of up to 4 in one (the last group is padded with dummy passes if
+// needed, which costs less than doing the passes separately); with only SSE2, groups of 4 passes
+// in two vectors or 2 in one. ENC_STEREO_SINGLE passes or fewer left over use the single-pass
+// function (assembly or C). Returns TRUE if the last pass was done in a group, and then the
+// magnitude of the results (as scan_max_magnitude() would give) is in *magnitude.
+
+#ifndef ENC_STEREO_SINGLE
+#ifdef ENC_DECORR_NEON
+#define ENC_STEREO_SINGLE 0     // (no assembly on ARM, and the C is slower)
+#else
+#define ENC_STEREO_SINGLE 1     // (one pass alone is about as fast in the assembly or C)
+#endif
+#endif
+#ifndef ENC_MONO_SINGLE
+#ifdef ENC_DECORR_NEON
+#define ENC_MONO_SINGLE 0
+#elif defined(ENC_DECORR_AVX2)
+#define ENC_MONO_SINGLE 3
+#else
+#define ENC_MONO_SINGLE 5       // (the mono assembly is fastest for the default 5 terms)
+#endif
+#endif
+#ifndef ENC_ONE_VEC_MAX     // the most passes left that use a single AVX2 vector rather than two
+#define ENC_ONE_VEC_MAX 4
+#endif
+
+static int decorr_stereo_buffer (struct decorr_pass *dpp, int nterms, int32_t *buffer, int32_t sample_count, uint32_t *magnitude)
+{
+    int have_magnitude = FALSE;
+
+#ifdef ENC_DECORR_SIMD
+    if (sample_count >= ENC_DECORR_MIN)
+        while (nterms > ENC_STEREO_SINGLE) {
+#ifdef ENC_DECORR_AVX2
+            int n = nterms > ENC_ONE_VEC_MAX ? (nterms < 8 ? nterms : 8) : nterms;
+            *magnitude = decorr_group_enc (dpp, n, buffer, sample_count, 2, n > 4 ? 2 : 1);
+#else
+            int n = nterms > 2 ? (nterms < 4 ? nterms : 4) : nterms;
+            *magnitude = decorr_group_enc (dpp, n, buffer, sample_count, 2, n > 2 ? 2 : 1);
+#endif
+            have_magnitude = TRUE;
+            nterms -= n;
+            dpp += n;
+        }
+#endif
+
+    for (; nterms; nterms--, dpp++) {
+        DECORR_STEREO_PASS (dpp, buffer, sample_count);
+        have_magnitude = FALSE;
+    }
+
+    return have_magnitude;
+}
+
+// Do all the mono decorrelation passes of a block (in place) and return the magnitude of the
+// results: with AVX2, groups of up to 16 passes in two vectors or 8 in one; with only SSE2,
+// groups of up to 8 in two vectors or 4 in one (padded with dummy passes as needed).
+// ENC_MONO_SINGLE passes or fewer left over use the multi-pass assembly or C function, which
+// also does the magnitude scan when there are no passes at all. (The group size is limited by
+// ENC_RING, because the final histories must still be in the ring at the end.)
+
+static uint32_t decorr_mono_buffer_enc (struct decorr_pass *dpp, int nterms, int32_t *buffer, int32_t sample_count)
+{
+    struct decorr_pass *first = dpp;
+    uint32_t mag = 0;
+
+#ifdef ENC_DECORR_SIMD
+    if (sample_count >= ENC_DECORR_MIN)
+        while (nterms > ENC_MONO_SINGLE) {
+#ifdef ENC_DECORR_AVX2
+            int n = nterms < 16 ? nterms : 16;
+            mag = decorr_group_enc (dpp, n, buffer, sample_count, 1, n > 8 ? 2 : 1);
+#else
+            int n = nterms < 8 ? nterms : 8;
+            mag = decorr_group_enc (dpp, n, buffer, sample_count, 1, n > 4 ? 2 : 1);
+#endif
+            nterms -= n;
+            dpp += n;
+        }
+#endif
+
+    if (nterms || dpp == first)
+        mag = DECORR_MONO_BUFFER (buffer, dpp, nterms, sample_count);
+
+    return mag;
+}
+
 static int pack_samples (WavpackStream *wps, int32_t *buffer)
 {
     WavpackStream saved_stream;
@@ -1185,7 +1998,7 @@ static int pack_samples (WavpackStream *wps, int32_t *buffer)
 
         if (!(flags & HYBRID_FLAG) && (flags & MONO_DATA)) {
             if (!wps->num_passes) {
-                max_magnitude = DECORR_MONO_BUFFER (buffer, wps->decorr_passes, wps->num_terms, sample_count);
+                max_magnitude = decorr_mono_buffer_enc (wps->decorr_passes, wps->num_terms, buffer, sample_count);
                 m = sample_count & (MAX_TERM - 1);
             }
 
@@ -1203,12 +2016,9 @@ static int pack_samples (WavpackStream *wps, int32_t *buffer)
                         bptr [1] += ((bptr [0] -= bptr [1]) >> 1);
                 }
 
-                for (tcount = wps->num_terms, dpp = wps->decorr_passes; tcount-- ; dpp++)
-                    DECORR_STEREO_PASS (dpp, buffer, sample_count);
-
                 m = sample_count & (MAX_TERM - 1);
 
-                if (repack_possible)
+                if (!decorr_stereo_buffer (wps->decorr_passes, wps->num_terms, buffer, sample_count, &max_magnitude) && repack_possible)
                     max_magnitude = SCAN_MAX_MAGNITUDE (buffer, sample_count * 2);
             }
 

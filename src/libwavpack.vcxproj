@@ -162,6 +162,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="decorr_tables.h" />
+    <ClInclude Include="log2_simd.h" />
     <ClInclude Include="unpack3.h" />
     <ClInclude Include="wavpack_local.h" />
     <ClInclude Include="wavpack_version.h" />

@@ -157,6 +157,7 @@ src_libwavpack_la_SOURCES = \
 	src/unpack_utils.c \
 	src/write_words.c \
 	src/decorr_tables.h \
+	src/log2_simd.h \
 	src/unpack3.h \
 	src/wavpack_local.h \
 	src/wavpack_version.h

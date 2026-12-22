@@ -696,7 +696,21 @@ ALWAYS_INLINE void update_error_limit_inline (WavpackStream *wps, struct entropy
     }
 }
 
-#ifdef OPT_ASM_X86
+// SIMD decorrelation passes (in pack.c) for the "extra" modes
+
+#if (defined(__SSE2__) || defined(_M_X64) || ((defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)) && \
+    !defined(NO_ENC_DECORR_NEON))) && !defined(NO_DECORR_PASSES_SIMD)
+#define DECORR_PASSES_SIMD
+void decorr_passes_simd (struct decorr_pass *dpp, int nterms, int32_t *buffer, int32_t sample_count, int chans);
+#endif
+
+#if (defined(OPT_ASM_X86) || defined(OPT_ASM_X64)) && (defined(__AVX2__) || defined(LOG2BUFFER_SSE2)) && !defined(NO_LOG2BUFFER_SIMD)
+#define LOG2BUFFER_SIMD
+#define LOG2BUFFER log2buffer_simd
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)) && !defined(NO_LOG2BUFFER_SIMD)
+#define LOG2BUFFER_SIMD     // (NEON: with the limit checked as the C version does it)
+#define LOG2BUFFER log2buffer_simd
+#elif defined(OPT_ASM_X86)
 #define LOG2BUFFER log2buffer_x86
 #elif defined(OPT_ASM_X64) && (defined (_WIN64) || defined(__CYGWIN__) || defined(__MINGW64__) || defined(__midipix__))
 #define LOG2BUFFER log2buffer_x64win

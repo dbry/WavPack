@@ -32,6 +32,7 @@
 // are wildly unstable.
 
 #define LOG_LIMIT 6912
+#define PRIME_SAMPLES 2048     // (the samples used to "prime" a pass, in reverse)
 
 //#define EXTRA_DUMP        // dump generated filter data to error_line()
 
@@ -336,7 +337,13 @@ static void reverse_decorr (struct decorr_pass *dpp)
     }
 }
 
-static void decorr_stereo_buffer (WavpackExtraInfo *info, int32_t *samples, int32_t *outsamples, int32_t num_samples, int tindex)
+// Run pass tindex of info->dps over the block: prime it (as decorr_stereo_pass_reverse() does),
+// store its starting state in info->dps [tindex], and run it forward over the first
+// forward_samples samples (all of them in decorr_stereo_buffer()), leaving its state at that point
+// in *state (if not NULL).
+
+static void decorr_stereo_buffer_part (WavpackExtraInfo *info, int32_t *samples, int32_t *outsamples, int32_t num_samples, int tindex,
+    int32_t forward_samples, struct decorr_pass *state)
 {
     struct decorr_pass dp, *dppi = info->dps + tindex;
     int delta = dppi->delta, pre_delta;
@@ -380,8 +387,574 @@ static void decorr_stereo_buffer (WavpackExtraInfo *info, int32_t *samples, int3
 //    if (memcmp (dppi, &dp, sizeof (dp)))
 //      error_line ("decorr_passes don't match, delta = %d", delta);
 
-    decorr_stereo_pass (samples, outsamples, num_samples, &dp, 1);
+    decorr_stereo_pass (samples, outsamples, forward_samples, &dp, 1);
+
+    if (state)
+        *state = dp;
 }
+
+static void decorr_stereo_buffer (WavpackExtraInfo *info, int32_t *samples, int32_t *outsamples, int32_t num_samples, int tindex)
+{
+    decorr_stereo_buffer_part (info, samples, outsamples, num_samples, tindex, num_samples, NULL);
+}
+
+// Run passes first to last - 1 of info->dps over the block, from info->sampleptrs [first] to
+// info->sampleptrs [last], as decorr_stereo_buffer() for each would (including the starting
+// states stored in info->dps), except that the intermediate buffers are left incomplete (they're
+// never used again without being redone). With SIMD, each pass is primed and run on its own only
+// over the first PRIME_SAMPLES samples (all the next pass needs), and then all the passes are run
+// together over the rest; a delta of 0 needs each pass's complete input (for its averaging pass),
+// so then (and for short blocks) the passes are run one by one.
+
+static void decorr_stereo_passes (WavpackExtraInfo *info, int first, int last, int32_t num_samples)
+{
+    int j;
+
+#ifdef DECORR_PASSES_SIMD
+    struct decorr_pass chain_passes [MAX_NTERMS];
+
+    for (j = first; j < last && info->dps [j].delta; ++j);
+
+    if (j == last && last > first && num_samples >= PRIME_SAMPLES * 2) {
+        for (j = first; j < last; ++j)
+            decorr_stereo_buffer_part (info, info->sampleptrs [j], info->sampleptrs [j+1], num_samples, j, PRIME_SAMPLES, chain_passes + j - first);
+
+        memcpy (info->sampleptrs [last] + PRIME_SAMPLES * 2, info->sampleptrs [first] + PRIME_SAMPLES * 2, (num_samples - PRIME_SAMPLES) * 2 * sizeof (int32_t));
+        decorr_passes_simd (chain_passes, last - first, info->sampleptrs [last] + PRIME_SAMPLES * 2, num_samples - PRIME_SAMPLES, 2);
+        return;
+    }
+#endif
+
+    for (j = first; j < last; ++j)
+        decorr_stereo_buffer (info, info->sampleptrs [j], info->sampleptrs [j+1], num_samples, j);
+}
+
+#if (defined(__SSE2__) || defined(_M_X64) || defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)) && \
+    !defined(NO_SEARCH_SIMD)
+
+// SIMD for the term search (recurse_stereo()): all the candidate terms are tried on the same
+// input together, each in a pair of lanes (left, right): with AVX2, terms 1-4 in the first
+// vector, 5-8 in the second, 17, 18, -3 and -2 in the third, and -1 in the fourth; with SSE2
+// or NEON, two terms per vector in the same order, in two runs over the block (1-8, then the rest, so the
+// vectors fit in the registers). Every step loads the last 8 frames and the current one, and
+// each lane takes the value to predict from by permuting and blending those, so the lanes need
+// no history of their own; the first 8 frames (where the history matters) are done by
+// decorr_stereo_pass(). The arithmetic (16-bit weights, two PMADDWDs, the negative terms'
+// weights clipped to +/-1024) is the same as the regular modes' SIMD and the assembly. The kernel
+// also sums the log2 of each lane's outputs (as log2buffer() would) and notes any lane that
+// reaches the limit, so the outputs themselves are never stored. (With NEON, the weights are 32
+// bits and the arithmetic is apply_weight() exactly, as in the regular modes' NEON code, and the
+// limit is checked as the C log2buffer() does it.)
+
+#define SEARCH_SIMD
+#include "log2_simd.h"
+
+#ifdef SEARCH_SIMD_CHECK    // (checks the priming against decorr_stereo_pass_reverse())
+#include <stdio.h>
+#endif
+
+#define SEARCH_TERMS 13
+
+static const int search_terms [SEARCH_TERMS] = { 1, 2, 3, 4, 5, 6, 7, 8, 17, 18, -3, -2, -1 };
+
+typedef struct {
+    int32_t weight [32], over [32];     // (lane 2 * t is term search_terms [t] left, 2 * t + 1 right;
+    uint32_t sum [32];                  //  over [lane] is non-zero if any log2 reached the limit)
+} SearchLanes;
+
+#if defined(L2_NEON)
+
+#if defined(__GNUC__)
+static __inline__ __attribute__ ((always_inline))
+#else
+static __inline
+#endif
+int32x4_t search_res (int32x4_t x, int32x4_t sam, int32x4_t w)
+{
+#ifdef __aarch64__
+    return vsubq_s32 (x, vrshrn_high_n_s64 (vrshrn_n_s64 (vmull_s32 (vget_low_s32 (w), vget_low_s32 (sam)), 10),
+                                            vmull_high_s32 (w, sam), 10));
+#else
+    return vsubq_s32 (x, vcombine_s32 (vrshrn_n_s64 (vmull_s32 (vget_low_s32 (w), vget_low_s32 (sam)), 10),
+                                       vrshrn_n_s64 (vmull_s32 (vget_high_s32 (w), vget_high_s32 (sam)), 10)));
+#endif
+}
+
+// the weight update: delta signed by sam, then added or subtracted (or not) by the sign of res
+
+#define SEARCH_UPDATE(w,sam,res) do {                                                               \
+    int32x4_t d_ = vandq_s32 (vbslq_s32 (vcltq_s32 (sam, zero), ndlt, dlt), vreinterpretq_s32_u32 (vtstq_s32 (sam, sam))); \
+    w = vbslq_s32 (vcltq_s32 (res, zero), vsubq_s32 (w, d_), vbslq_s32 (vcgtq_s32 (res, zero), vaddq_s32 (w, d_), w)); \
+} while (0)
+
+#define SEARCH_CLIP(v) (w##v = vminq_s32 (vmaxq_s32 (w##v, wlo), whi))
+#define SEARCH_NOCLIP(v) ((void) 0)
+
+// one vector of a step (the result in r##v), and the log2 sums and maxima of the results: on
+// AArch64, of four vectors at once (see log2_x16())
+
+#define SEARCH_VEC(v,sam,CLIP) int32x4_t r##v = search_res (x, sam, w##v); SEARCH_UPDATE (w##v, sam, r##v); CLIP (v)
+#define SEARCH_ACC(v,log) (sum##v = vaddq_s32 (sum##v, log), max##v = vmaxq_s32 (max##v, log))
+
+#ifdef L2_TBL16
+#define SEARCH_LOG2_4(a,b,c,d) do { int32x4_t la_, lb_, lc_, ld_;                                   \
+    log2_x16 (&tb, r##a, r##b, r##c, r##d, &la_, &lb_, &lc_, &ld_);                                \
+    SEARCH_ACC (a, la_); SEARCH_ACC (b, lb_); SEARCH_ACC (c, lc_); SEARCH_ACC (d, ld_); } while (0)
+#define SEARCH_LOG2_3(a,b,c) do { int32x4_t la_, lb_, lc_, ld_;                                     \
+    log2_x16 (&tb, r##a, r##b, r##c, zero, &la_, &lb_, &lc_, &ld_);                                \
+    SEARCH_ACC (a, la_); SEARCH_ACC (b, lb_); SEARCH_ACC (c, lc_); (void) ld_; } while (0)
+#define SEARCH_TABLE L2Table tb; log2_table_init (&tb);
+#else
+#define SEARCH_LOG2_4(a,b,c,d) do { SEARCH_ACC (a, log2_lanes (r##a)); SEARCH_ACC (b, log2_lanes (r##b)); \
+    SEARCH_ACC (c, log2_lanes (r##c)); SEARCH_ACC (d, log2_lanes (r##d)); } while (0)
+#define SEARCH_LOG2_3(a,b,c) do { SEARCH_ACC (a, log2_lanes (r##a)); SEARCH_ACC (b, log2_lanes (r##b)); \
+    SEARCH_ACC (c, log2_lanes (r##c)); } while (0)
+#define SEARCH_TABLE
+#endif
+
+#define SEARCH_LOAD_W(v,i) int32x4_t w##v = vld1q_s32 (sl->weight + (i)), sum##v = zero, max##v = zero
+#define SEARCH_STORE(v,i) do {                                                                      \
+    vst1q_s32 (sl->weight + (i), w##v);                                                             \
+    vst1q_s32 ((int32_t *) sl->sum + (i), sum##v);                                                  \
+    vst1q_s32 (sl->over + (i), vreinterpretq_s32_u32 (vcgtq_s32 (max##v, lim)));                    \
+} while (0)
+
+#define SEARCH_LIMIT(limit) ((limit) && (limit) < (9 << 8) ? (9 << 8) : (limit))   // (as log2buffer() in C)
+#define SEARCH_X(i) vcombine_s32 (vld1_s32 (in + (i) * 2), vld1_s32 (in + (i) * 2))
+#define SEARCH_SWAPHALF(v) vextq_s32 (v, v, 2)
+
+// the terms 1-8 (lanes 0-15), in four vectors, from two frames each
+
+#if defined(__GNUC__)
+static __inline__ __attribute__ ((always_inline))
+#else
+static
+#endif
+void search_stereo_lanes_a (const int32_t *in, int32_t start, int32_t end, SearchLanes *sl, int delta, int limit, int do_log2)
+{
+    const int32x4_t zero = vdupq_n_s32 (0), dlt = vdupq_n_s32 (delta), ndlt = vdupq_n_s32 (-delta);
+    const int32x4_t lim = vdupq_n_s32 (SEARCH_LIMIT (limit) - 1);
+    SEARCH_LOAD_W (0, 0); SEARCH_LOAD_W (1, 4); SEARCH_LOAD_W (2, 8); SEARCH_LOAD_W (3, 12);
+    int32_t i;
+    SEARCH_TABLE
+
+    for (i = start; i < end; ++i) {
+        int32x4_t x = SEARCH_X (i);
+        int32x4_t sam0 = SEARCH_SWAPHALF (vld1q_s32 (in + i * 2 - 4));
+        int32x4_t sam1 = SEARCH_SWAPHALF (vld1q_s32 (in + i * 2 - 8));
+        int32x4_t sam2 = SEARCH_SWAPHALF (vld1q_s32 (in + i * 2 - 12));
+        int32x4_t sam3 = SEARCH_SWAPHALF (vld1q_s32 (in + i * 2 - 16));
+
+        SEARCH_VEC (0, sam0, SEARCH_NOCLIP);
+        SEARCH_VEC (1, sam1, SEARCH_NOCLIP);
+        SEARCH_VEC (2, sam2, SEARCH_NOCLIP);
+        SEARCH_VEC (3, sam3, SEARCH_NOCLIP);
+
+        if (do_log2)
+            SEARCH_LOG2_4 (0, 1, 2, 3);
+    }
+
+    SEARCH_STORE (0, 0); SEARCH_STORE (1, 4); SEARCH_STORE (2, 8); SEARCH_STORE (3, 12);
+}
+
+// the terms 17, 18, -3, -2 and -1 (lanes 16-25, and 26-27 as dummies), in three vectors
+
+#if defined(__GNUC__)
+static __inline__ __attribute__ ((always_inline))
+#else
+static
+#endif
+void search_stereo_lanes_b (const int32_t *in, int32_t start, int32_t end, SearchLanes *sl, int delta, int limit, int do_log2)
+{
+    static const int32_t m2_ [4] = { 0, 0, -1, 0 }, modd_ [4] = { 0, -1, 0, -1 };
+    const int32x4_t zero = vdupq_n_s32 (0), dlt = vdupq_n_s32 (delta), ndlt = vdupq_n_s32 (-delta);
+    const int32x4_t lim = vdupq_n_s32 (SEARCH_LIMIT (limit) - 1);
+    const int32x4_t wlo = vdupq_n_s32 (-1024), whi = vdupq_n_s32 (1024);
+    const uint32x4_t m2 = vreinterpretq_u32_s32 (vld1q_s32 (m2_)), modd = vreinterpretq_u32_s32 (vld1q_s32 (modd_));
+    SEARCH_LOAD_W (4, 16); SEARCH_LOAD_W (5, 20); SEARCH_LOAD_W (6, 24);
+    int32_t i;
+    SEARCH_TABLE
+
+    for (i = start; i < end; ++i) {
+        int32x4_t x = SEARCH_X (i);
+        int32x4_t nearv = vld1q_s32 (in + i * 2 - 4);                              // frames i-2 and i-1
+        int32x4_t p1 = vcombine_s32 (vget_high_s32 (nearv), vget_high_s32 (nearv)), xs = vrev64q_s32 (x);
+        int32x4_t dd = vsubq_s32 (p1, vcombine_s32 (vget_low_s32 (nearv), vget_low_s32 (nearv))), xp = vrev64q_s32 (p1);
+        int32x4_t sam4 = vcombine_s32 (vget_low_s32 (vaddq_s32 (p1, dd)), vget_high_s32 (vaddq_s32 (p1, vshrq_n_s32 (dd, 1))));
+        int32x4_t sam5 = vbslq_s32 (m2, xs, xp);                    // -3: xp; -2: xs (L), xp (R)
+        int32x4_t sam6 = vbslq_s32 (modd, xs, xp);                  // -1: xp (L), xs (R)
+
+        SEARCH_VEC (4, sam4, SEARCH_NOCLIP);
+        SEARCH_VEC (5, sam5, SEARCH_CLIP);
+        SEARCH_VEC (6, sam6, SEARCH_CLIP);
+
+        if (do_log2)
+            SEARCH_LOG2_3 (4, 5, 6);
+    }
+
+    SEARCH_STORE (4, 16); SEARCH_STORE (5, 20); SEARCH_STORE (6, 24);
+}
+
+static void search_stereo_prime (const int32_t *in, int32_t end, SearchLanes *sl, int delta)
+{
+    search_stereo_lanes_a (in, MAX_TERM, end, sl, delta, 0, 0);
+    search_stereo_lanes_b (in, MAX_TERM, end, sl, delta, 0, 0);
+}
+
+static void search_stereo_run (const int32_t *in, int32_t end, SearchLanes *sl, int delta, int limit)
+{
+    search_stereo_lanes_a (in, MAX_TERM, end, sl, delta, limit, 1);
+    search_stereo_lanes_b (in, MAX_TERM, end, sl, delta, limit, 1);
+}
+
+#elif defined(__AVX2__)
+
+#define SEARCH_RES(x,sam,w) _mm256_sub_epi32 (_mm256_sub_epi32 (x,                                  \
+    _mm256_srai_epi32 (_mm256_madd_epi16 (_mm256_or_si256 (_mm256_slli_epi32 (_mm256_and_si256 (sam, \
+        low15), 16), one), w), 10)),                                                                \
+    _mm256_slli_epi32 (_mm256_madd_epi16 (_mm256_and_si256 (_mm256_slli_epi32 (sam, 1), himask), w), 5))
+
+#define SEARCH_CLIP(v) (w##v = _mm256_min_epi16 (_mm256_max_epi16 (w##v, wlo##v), whi##v))
+#define SEARCH_NOCLIP(v) ((void) 0)
+
+#define SEARCH_VEC(v,sam,CLIP) do {                                                                 \
+    __m256i res = SEARCH_RES (x, sam, w##v);                                                        \
+    w##v = _mm256_add_epi32 (w##v, _mm256_sign_epi32 (_mm256_sign_epi32 (dlt, sam), res));          \
+    CLIP (v);                                                                                       \
+    if (do_log2) {                                                                                  \
+        __m256i log = log2_lanes (res);                                                             \
+        sum##v = _mm256_add_epi32 (sum##v, log);                                                    \
+        max##v = _mm256_max_epi32 (max##v, log);                                                    \
+    }                                                                                               \
+} while (0)
+
+#if defined(__GNUC__)
+static __inline__ __attribute__ ((always_inline))
+#elif defined(_MSC_VER)
+static __forceinline
+#else
+static
+#endif
+void search_stereo_lanes (const int32_t *in, int32_t start, int32_t end, SearchLanes *sl, int delta, int limit, int do_log2)
+{
+    const __m256i himask = _mm256_set1_epi32 ((int32_t) 0xffff0000), low15 = _mm256_set1_epi32 (0x7fff);
+    const __m256i one = _mm256_set1_epi32 (1), round = _mm256_set1_epi32 (512), dlt = _mm256_set1_epi32 (delta << 16);
+    const __m256i lag_idx = _mm256_setr_epi32 (6, 7, 4, 5, 2, 3, 0, 1), p1_idx = _mm256_setr_epi32 (6, 7, 6, 7, 6, 7, 6, 7);
+    const __m256i p2_idx = _mm256_setr_epi32 (4, 5, 4, 5, 4, 5, 4, 5), xp_idx = _mm256_setr_epi32 (7, 6, 7, 6, 7, 6, 7, 6);
+    const __m256i lim_lo = _mm256_set1_epi32 ((int32_t) ((uint32_t) -1024 << 16) | 512), lim_hi = _mm256_set1_epi32 ((1024 << 16) | 512);
+    const __m256i wlo2 = _mm256_blend_epi32 (_mm256_set1_epi32 ((int32_t) ((uint32_t) -32768 << 16) | 512), lim_lo, 0xf0);
+    const __m256i whi2 = _mm256_blend_epi32 (_mm256_set1_epi32 ((32767 << 16) | 512), lim_hi, 0xf0), wlo3 = lim_lo, whi3 = lim_hi;
+    __m256i w0 = _mm256_or_si256 (_mm256_slli_epi32 (_mm256_loadu_si256 ((__m256i *) sl->weight), 16), round);
+    __m256i w1 = _mm256_or_si256 (_mm256_slli_epi32 (_mm256_loadu_si256 ((__m256i *) (sl->weight + 8)), 16), round);
+    __m256i w2 = _mm256_or_si256 (_mm256_slli_epi32 (_mm256_loadu_si256 ((__m256i *) (sl->weight + 16)), 16), round);
+    __m256i w3 = _mm256_or_si256 (_mm256_slli_epi32 (_mm256_loadu_si256 ((__m256i *) (sl->weight + 24)), 16), round);
+    __m256i sum0 = _mm256_setzero_si256 (), sum1 = sum0, sum2 = sum0, sum3 = sum0;
+    __m256i max0 = sum0, max1 = sum0, max2 = sum0, max3 = sum0;
+    int32_t i;
+
+    for (i = start; i < end; ++i) {
+        __m256i nearv = _mm256_loadu_si256 ((const __m256i *) (in + i * 2 - 8));    // frames i-4 to i-1
+        __m256i farv = _mm256_loadu_si256 ((const __m256i *) (in + i * 2 - 16));    // frames i-8 to i-5
+        __m256i x = _mm256_castpd_si256 (_mm256_broadcast_sd ((const double *) (in + i * 2)));
+        __m256i xs = _mm256_shuffle_epi32 (x, 0xb1), xp = _mm256_permutevar8x32_epi32 (nearv, xp_idx);
+        __m256i p1 = _mm256_permutevar8x32_epi32 (nearv, p1_idx);
+        __m256i dd = _mm256_sub_epi32 (p1, _mm256_permutevar8x32_epi32 (nearv, p2_idx));
+        __m256i sam0 = _mm256_permutevar8x32_epi32 (nearv, lag_idx), sam1 = _mm256_permutevar8x32_epi32 (farv, lag_idx), sam2, sam3;
+
+        sam2 = _mm256_blend_epi32 (_mm256_add_epi32 (p1, dd), _mm256_add_epi32 (p1, _mm256_srai_epi32 (dd, 1)), 0x0c);
+        sam2 = _mm256_blend_epi32 (_mm256_blend_epi32 (sam2, xp, 0xb0), xs, 0x40);     // -3: xp; -2: xs (L), xp (R)
+        sam3 = _mm256_blend_epi32 (xp, xs, 0xaa);                                       // -1: xp (L), xs (R)
+
+        SEARCH_VEC (0, sam0, SEARCH_NOCLIP);
+        SEARCH_VEC (1, sam1, SEARCH_NOCLIP);
+        SEARCH_VEC (2, sam2, SEARCH_CLIP);
+        SEARCH_VEC (3, sam3, SEARCH_CLIP);
+    }
+
+    _mm256_storeu_si256 ((__m256i *) sl->weight, _mm256_srai_epi32 (w0, 16));
+    _mm256_storeu_si256 ((__m256i *) (sl->weight + 8), _mm256_srai_epi32 (w1, 16));
+    _mm256_storeu_si256 ((__m256i *) (sl->weight + 16), _mm256_srai_epi32 (w2, 16));
+    _mm256_storeu_si256 ((__m256i *) (sl->weight + 24), _mm256_srai_epi32 (w3, 16));
+    _mm256_storeu_si256 ((__m256i *) sl->sum, sum0);
+    _mm256_storeu_si256 ((__m256i *) (sl->sum + 8), sum1);
+    _mm256_storeu_si256 ((__m256i *) (sl->sum + 16), sum2);
+    _mm256_storeu_si256 ((__m256i *) (sl->sum + 24), sum3);
+    _mm256_storeu_si256 ((__m256i *) sl->over, _mm256_cmpgt_epi32 (max0, _mm256_set1_epi32 (limit - 1)));
+    _mm256_storeu_si256 ((__m256i *) (sl->over + 8), _mm256_cmpgt_epi32 (max1, _mm256_set1_epi32 (limit - 1)));
+    _mm256_storeu_si256 ((__m256i *) (sl->over + 16), _mm256_cmpgt_epi32 (max2, _mm256_set1_epi32 (limit - 1)));
+    _mm256_storeu_si256 ((__m256i *) (sl->over + 24), _mm256_cmpgt_epi32 (max3, _mm256_set1_epi32 (limit - 1)));
+}
+
+static void search_stereo_prime (const int32_t *in, int32_t end, SearchLanes *sl, int delta)
+{
+    search_stereo_lanes (in, MAX_TERM, end, sl, delta, 0, 0);
+}
+
+static void search_stereo_run (const int32_t *in, int32_t end, SearchLanes *sl, int delta, int limit)
+{
+    search_stereo_lanes (in, MAX_TERM, end, sl, delta, limit, 1);
+}
+
+#else
+
+#ifdef __SSSE3__
+#include <tmmintrin.h>
+#define SEARCH_UPDATE(w,sam,res) (w = _mm_add_epi32 (w, _mm_sign_epi32 (_mm_sign_epi32 (dlt, sam), res)))
+#else
+#define SEARCH_UPDATE(w,sam,res) do {                                                               \
+    __m128i sign_ = _mm_srai_epi32 (_mm_xor_si128 (sam, res), 31), zero_ = _mm_setzero_si128 ();    \
+    __m128i dlt_ = _mm_andnot_si128 (_mm_cmpeq_epi32 (res, zero_), _mm_andnot_si128 (_mm_cmpeq_epi32 (sam, zero_), dlt)); \
+    w = _mm_add_epi32 (w, _mm_sub_epi32 (_mm_xor_si128 (dlt_, sign_), sign_));                      \
+} while (0)
+#endif
+
+#define SEARCH_RES(x,sam,w) _mm_sub_epi32 (_mm_sub_epi32 (x,                                        \
+    _mm_srai_epi32 (_mm_madd_epi16 (_mm_or_si128 (_mm_slli_epi32 (_mm_and_si128 (sam, low15), 16), one), w), 10)), \
+    _mm_slli_epi32 (_mm_madd_epi16 (_mm_and_si128 (_mm_slli_epi32 (sam, 1), himask), w), 5))
+
+#define SEARCH_CLIP(v) (w##v = _mm_min_epi16 (_mm_max_epi16 (w##v, wlo), whi))
+#define SEARCH_NOCLIP(v) ((void) 0)
+#define SEARCH_SEL(m,a,b) _mm_or_si128 (_mm_and_si128 (m, a), _mm_andnot_si128 (m, b))
+
+#define SEARCH_VEC(v,sam,CLIP) do {                                                                 \
+    __m128i res = SEARCH_RES (x, sam, w##v);                                                        \
+    SEARCH_UPDATE (w##v, sam, res);                                                                 \
+    CLIP (v);                                                                                       \
+    if (do_log2) {                                                                                  \
+        __m128i log = log2_lanes (res);                                                             \
+        sum##v = _mm_add_epi32 (sum##v, log);                                                       \
+        over = _mm_or_si128 (over, _mm_and_si128 (_mm_cmpgt_epi32 (log, lim), _mm_set1_epi32 (1 << v))); \
+    }                                                                                               \
+} while (0)
+
+#define SEARCH_LOAD_W(v,i) __m128i w##v = _mm_or_si128 (_mm_slli_epi32 (_mm_loadu_si128 ((__m128i *) (sl->weight + (i))), 16), round)
+#define SEARCH_STORE(v,i) do {                                                                      \
+    _mm_storeu_si128 ((__m128i *) (sl->weight + (i)), _mm_srai_epi32 (w##v, 16));                   \
+    _mm_storeu_si128 ((__m128i *) (sl->sum + (i)), sum##v);                                         \
+} while (0)
+
+// the terms 1-8 (lanes 0-15), in four vectors, from two frames each
+
+#if defined(__GNUC__)
+static __inline__ __attribute__ ((always_inline))
+#elif defined(_MSC_VER)
+static __forceinline
+#else
+static
+#endif
+void search_stereo_lanes_a (const int32_t *in, int32_t start, int32_t end, SearchLanes *sl, int delta, int limit, int do_log2)
+{
+    const __m128i himask = _mm_set1_epi32 ((int32_t) 0xffff0000), low15 = _mm_set1_epi32 (0x7fff);
+    const __m128i one = _mm_set1_epi32 (1), round = _mm_set1_epi32 (512), dlt = _mm_set1_epi32 (delta << 16);
+    const __m128i lim = _mm_set1_epi32 (limit - 1);
+    __m128i sum0 = _mm_setzero_si128 (), sum1 = sum0, sum2 = sum0, sum3 = sum0, over = sum0;
+    SEARCH_LOAD_W (0, 0); SEARCH_LOAD_W (1, 4); SEARCH_LOAD_W (2, 8); SEARCH_LOAD_W (3, 12);
+    int32_t i, l;
+
+    for (i = start; i < end; ++i) {
+        __m128i x = _mm_shuffle_epi32 (_mm_loadl_epi64 ((const __m128i *) (in + i * 2)), 0x44);
+        __m128i sam0 = _mm_shuffle_epi32 (_mm_loadu_si128 ((const __m128i *) (in + i * 2 - 4)), 0x4e);
+        __m128i sam1 = _mm_shuffle_epi32 (_mm_loadu_si128 ((const __m128i *) (in + i * 2 - 8)), 0x4e);
+        __m128i sam2 = _mm_shuffle_epi32 (_mm_loadu_si128 ((const __m128i *) (in + i * 2 - 12)), 0x4e);
+        __m128i sam3 = _mm_shuffle_epi32 (_mm_loadu_si128 ((const __m128i *) (in + i * 2 - 16)), 0x4e);
+
+        SEARCH_VEC (0, sam0, SEARCH_NOCLIP);
+        SEARCH_VEC (1, sam1, SEARCH_NOCLIP);
+        SEARCH_VEC (2, sam2, SEARCH_NOCLIP);
+        SEARCH_VEC (3, sam3, SEARCH_NOCLIP);
+    }
+
+    SEARCH_STORE (0, 0); SEARCH_STORE (1, 4); SEARCH_STORE (2, 8); SEARCH_STORE (3, 12);
+    _mm_storeu_si128 ((__m128i *) (sl->over + 28), over);
+
+    for (l = 0; l < 16; ++l)
+        sl->over [l] = sl->over [28 + (l & 3)] & (1 << (l >> 2));
+}
+
+// the terms 17, 18, -3, -2 and -1 (lanes 16-25, and 26-27 as dummies), in three vectors
+
+#if defined(__GNUC__)
+static __inline__ __attribute__ ((always_inline))
+#elif defined(_MSC_VER)
+static __forceinline
+#else
+static
+#endif
+void search_stereo_lanes_b (const int32_t *in, int32_t start, int32_t end, SearchLanes *sl, int delta, int limit, int do_log2)
+{
+    const __m128i himask = _mm_set1_epi32 ((int32_t) 0xffff0000), low15 = _mm_set1_epi32 (0x7fff);
+    const __m128i one = _mm_set1_epi32 (1), round = _mm_set1_epi32 (512), dlt = _mm_set1_epi32 (delta << 16);
+    const __m128i lim = _mm_set1_epi32 (limit - 1), m01 = _mm_setr_epi32 (-1, -1, 0, 0);
+    const __m128i m2 = _mm_setr_epi32 (0, 0, -1, 0), modd = _mm_setr_epi32 (0, -1, 0, -1);
+    const __m128i wlo = _mm_set1_epi32 ((int32_t) ((uint32_t) -1024 << 16) | 512), whi = _mm_set1_epi32 ((1024 << 16) | 512);
+    __m128i sum4 = _mm_setzero_si128 (), sum5 = sum4, sum6 = sum4, over = sum4;
+    SEARCH_LOAD_W (4, 16); SEARCH_LOAD_W (5, 20); SEARCH_LOAD_W (6, 24);
+    int32_t i, l;
+
+    for (i = start; i < end; ++i) {
+        __m128i x = _mm_shuffle_epi32 (_mm_loadl_epi64 ((const __m128i *) (in + i * 2)), 0x44);
+        __m128i nearv = _mm_loadu_si128 ((const __m128i *) (in + i * 2 - 4));       // frames i-2 and i-1
+        __m128i p1 = _mm_shuffle_epi32 (nearv, 0xee), xs = _mm_shuffle_epi32 (x, 0xb1);
+        __m128i dd = _mm_sub_epi32 (p1, _mm_shuffle_epi32 (nearv, 0x44)), xp = _mm_shuffle_epi32 (nearv, 0xbb);
+        __m128i sam4 = SEARCH_SEL (m01, _mm_add_epi32 (p1, dd), _mm_add_epi32 (p1, _mm_srai_epi32 (dd, 1)));
+        __m128i sam5 = SEARCH_SEL (m2, xs, xp);                     // -3: xp; -2: xs (L), xp (R)
+        __m128i sam6 = SEARCH_SEL (modd, xs, xp);                   // -1: xp (L), xs (R)
+
+        SEARCH_VEC (4, sam4, SEARCH_NOCLIP);
+        SEARCH_VEC (5, sam5, SEARCH_CLIP);
+        SEARCH_VEC (6, sam6, SEARCH_CLIP);
+    }
+
+    SEARCH_STORE (4, 16); SEARCH_STORE (5, 20); SEARCH_STORE (6, 24);
+    _mm_storeu_si128 ((__m128i *) (sl->over + 28), over);
+
+    for (l = 16; l < 28; ++l)
+        sl->over [l] = sl->over [28 + (l & 3)] & (1 << (l >> 2));
+}
+
+static void search_stereo_prime (const int32_t *in, int32_t end, SearchLanes *sl, int delta)
+{
+    search_stereo_lanes_a (in, MAX_TERM, end, sl, delta, 0, 0);
+    search_stereo_lanes_b (in, MAX_TERM, end, sl, delta, 0, 0);
+}
+
+static void search_stereo_run (const int32_t *in, int32_t end, SearchLanes *sl, int delta, int limit)
+{
+    search_stereo_lanes_a (in, MAX_TERM, end, sl, delta, limit, 1);
+    search_stereo_lanes_b (in, MAX_TERM, end, sl, delta, limit, 1);
+}
+
+#endif
+
+// the history of a pass after it's been run over 2048 frames, the last one being frame 0 of the
+// samples (i.e., the priming pass, backwards)
+
+static void search_stereo_history (struct decorr_pass *dp, const int32_t *samples)
+{
+    int k;
+
+    if (dp->term > MAX_TERM) {
+        dp->samples_A [0] = samples [0];
+        dp->samples_B [0] = samples [1];
+        dp->samples_A [1] = samples [2];
+        dp->samples_B [1] = samples [3];
+    }
+    else if (dp->term > 0)      // (only the term's own samples, as the assembly leaves them)
+        for (k = 0; k < dp->term; ++k) {
+            dp->samples_A [k] = samples [(dp->term - 1 - k) * 2];
+            dp->samples_B [k] = samples [(dp->term - 1 - k) * 2 + 1];
+        }
+    else if (dp->term == -1)
+        dp->samples_A [0] = samples [1];
+    else if (dp->term == -2)
+        dp->samples_B [0] = samples [0];
+    else if (dp->term == -3) {
+        dp->samples_A [0] = samples [1];
+        dp->samples_B [0] = samples [0];
+    }
+}
+
+// Find what decorr_stereo_buffer() followed by LOG2BUFFER() would give for each of the terms
+// (in bits [term + 3]), for pass tindex with the specified delta. Returns FALSE (and does nothing)
+// for a delta of 0 or blocks shorter than 2048 samples, which the regular code handles.
+
+static int search_stereo_terms (int32_t *samples, int32_t num_samples, int tindex, int delta, int limit, uint32_t *bits)
+{
+    int32_t rev_samples [2048 * 2], out_samples [MAX_TERM * 2];
+    uint32_t pre_bits [SEARCH_TERMS];
+    int pre_delta, i, t;
+    SearchLanes sl;
+
+    if (!delta || num_samples < 2048)
+        return FALSE;
+
+    if (delta == 7)
+        pre_delta = 7;
+    else if (delta < 2)
+        pre_delta = 3;
+    else
+        pre_delta = delta + 1;
+
+    // the priming pass (as decorr_stereo_pass_reverse() does it), forwards on a copy with the
+    // frames reversed
+
+    for (i = 0; i < 2048; ++i) {
+        rev_samples [i * 2] = samples [(2047 - i) * 2];
+        rev_samples [i * 2 + 1] = samples [(2047 - i) * 2 + 1];
+    }
+
+    CLEAR (sl);
+
+    for (t = 0; t < SEARCH_TERMS; ++t) {
+        struct decorr_pass dp;
+
+        CLEAR (dp);
+        dp.term = search_terms [t];
+        dp.delta = pre_delta;
+        decorr_stereo_pass (rev_samples, out_samples, MAX_TERM, &dp, 1);
+        sl.weight [t * 2] = dp.weight_A;
+        sl.weight [t * 2 + 1] = dp.weight_B;
+    }
+
+    search_stereo_prime (rev_samples, 2048, &sl, pre_delta);
+
+    // each term's history at the end of that pass, then the first 8 frames of the real pass
+
+    for (t = 0; t < SEARCH_TERMS; ++t) {
+        struct decorr_pass dp;
+
+        CLEAR (dp);
+        dp.term = search_terms [t];
+        dp.delta = delta;
+        dp.weight_A = sl.weight [t * 2];
+        dp.weight_B = sl.weight [t * 2 + 1];
+        search_stereo_history (&dp, samples);
+
+#ifdef SEARCH_SIMD_CHECK
+        {
+            struct decorr_pass ref;
+            static int32_t scratch [2048 * 2];
+
+            CLEAR (ref);
+            ref.term = dp.term;
+            ref.delta = pre_delta;
+            decorr_stereo_pass_reverse (samples, scratch, num_samples, &ref);
+
+            if (ref.weight_A != dp.weight_A || ref.weight_B != dp.weight_B ||
+                memcmp (ref.samples_A, dp.samples_A, sizeof (dp.samples_A)) ||
+                memcmp (ref.samples_B, dp.samples_B, sizeof (dp.samples_B)))
+                    fprintf (stderr, "search_stereo_terms(): term %d priming mismatch\n", dp.term);
+        }
+#endif
+
+        if (tindex == 0)
+            reverse_decorr (&dp);
+        else {
+            CLEARA (dp.samples_A);
+            CLEARA (dp.samples_B);
+        }
+
+        decorr_stereo_pass (samples, out_samples, MAX_TERM, &dp, 1);
+        sl.weight [t * 2] = dp.weight_A;
+        sl.weight [t * 2 + 1] = dp.weight_B;
+        pre_bits [t] = LOG2BUFFER (out_samples, MAX_TERM * 2, limit);
+    }
+
+    search_stereo_run (samples, num_samples, &sl, delta, limit);
+
+    for (t = 0; t < SEARCH_TERMS; ++t) {
+        uint32_t sum = sl.sum [t * 2] + sl.sum [t * 2 + 1];
+
+        if (pre_bits [t] == (uint32_t) -1 || (limit && (sl.over [t * 2] || sl.over [t * 2 + 1])))
+            bits [search_terms [t] + 3] = (uint32_t) -1;
+        else
+            bits [search_terms [t] + 3] = pre_bits [t] + sum;
+    }
+
+    return TRUE;
+}
+
+#endif
 
 static int log2overhead (int first_term, int num_terms)
 {
@@ -399,7 +972,8 @@ static void recurse_stereo (WavpackStream *wps, WavpackExtraInfo *info, int dept
 {
     int term, branches = ((wps->extra_flags & EXTRA_BRANCHES) >> 6) - depth;
     int32_t *samples, *outsamples;
-    uint32_t term_bits [22], bits;
+    uint32_t term_bits [22], simd_bits [22], bits;
+    int have_bits = FALSE;
 
     if (branches < 1 || depth + 1 == info->nterms)
         branches = 1;
@@ -407,6 +981,10 @@ static void recurse_stereo (WavpackStream *wps, WavpackExtraInfo *info, int dept
     CLEARA (term_bits);
     samples = info->sampleptrs [depth];
     outsamples = info->sampleptrs [depth + 1];
+
+#ifdef SEARCH_SIMD
+    have_bits = search_stereo_terms (samples, wps->wphdr.block_samples, depth, delta, info->log_limit, simd_bits);
+#endif
 
     for (term = -3; term <= 18; ++term) {
         if (!term || (term > 8 && term < 17))
@@ -424,13 +1002,21 @@ static void recurse_stereo (WavpackStream *wps, WavpackExtraInfo *info, int dept
 
         info->dps [depth].term = term;
         info->dps [depth].delta = delta;
-        decorr_stereo_buffer (info, samples, outsamples, wps->wphdr.block_samples, depth);
-        bits = LOG2BUFFER (outsamples, wps->wphdr.block_samples * 2, info->log_limit);
+
+        if (have_bits)
+            bits = simd_bits [term + 3];
+        else {
+            decorr_stereo_buffer (info, samples, outsamples, wps->wphdr.block_samples, depth);
+            bits = LOG2BUFFER (outsamples, wps->wphdr.block_samples * 2, info->log_limit);
+        }
 
         if (bits != (uint32_t) -1 && !(wps->wphdr.flags & HYBRID_FLAG))
             bits += log2overhead (info->dps [0].term, depth + 1);
 
         if (bits < info->best_bits) {
+            if (have_bits)      // (we need this term's pass state and outputs)
+                decorr_stereo_buffer (info, samples, outsamples, wps->wphdr.block_samples, depth);
+
             info->best_bits = bits;
             CLEARA (wps->decorr_passes);
             memcpy (wps->decorr_passes, info->dps, sizeof (info->dps [0]) * (depth + 1));
@@ -487,8 +1073,9 @@ static void delta_stereo (WavpackStream *wps, WavpackExtraInfo *info)
         for (i = 0; i < info->nterms && wps->decorr_passes [i].term; ++i) {
             info->dps [i].term = wps->decorr_passes [i].term;
             info->dps [i].delta = d;
-            decorr_stereo_buffer (info, info->sampleptrs [i], info->sampleptrs [i+1], wps->wphdr.block_samples, i);
         }
+
+        decorr_stereo_passes (info, 0, i, wps->wphdr.block_samples);
 
         bits = LOG2BUFFER (info->sampleptrs [i], wps->wphdr.block_samples * 2, info->log_limit);
 
@@ -512,8 +1099,9 @@ static void delta_stereo (WavpackStream *wps, WavpackExtraInfo *info)
         for (i = 0; i < info->nterms && wps->decorr_passes [i].term; ++i) {
             info->dps [i].term = wps->decorr_passes [i].term;
             info->dps [i].delta = d;
-            decorr_stereo_buffer (info, info->sampleptrs [i], info->sampleptrs [i+1], wps->wphdr.block_samples, i);
         }
+
+        decorr_stereo_passes (info, 0, i, wps->wphdr.block_samples);
 
         bits = LOG2BUFFER (info->sampleptrs [i], wps->wphdr.block_samples * 2, info->log_limit);
 
@@ -555,8 +1143,10 @@ static void sort_stereo (WavpackStream *wps, WavpackExtraInfo *info)
             info->dps [ri] = wps->decorr_passes [ri+1];
             info->dps [ri+1] = wps->decorr_passes [ri];
 
-            for (i = ri; i < info->nterms && wps->decorr_passes [i].term; ++i)
-                decorr_stereo_buffer (info, info->sampleptrs [i], info->sampleptrs [i+1], wps->wphdr.block_samples, i);
+            for (i = ri; i < info->nterms && wps->decorr_passes [i].term; ++i);
+
+            decorr_stereo_buffer (info, info->sampleptrs [ri], info->sampleptrs [ri+1], wps->wphdr.block_samples, ri);
+            decorr_stereo_passes (info, ri + 1, i, wps->wphdr.block_samples);
 
             bits = LOG2BUFFER (info->sampleptrs [i], wps->wphdr.block_samples * 2, info->log_limit);
 
@@ -809,6 +1399,7 @@ void execute_stereo (WavpackStream *wps, int32_t *samples, int no_history, int d
 
     for (pi = 0; pi < wps->num_passes;) {
         const WavpackDecorrSpec *wpds;
+        int32_t *out_buffer;
         int nterms, c, j;
 
         if (!pi)
@@ -848,7 +1439,53 @@ void execute_stereo (WavpackStream *wps, int32_t *samples, int no_history, int d
                 memcpy (temp_buffer [0], noisy_buffer ? noisy_buffer : samples, buf_size);
 
             CLEARA (save_decorr_passes);
+            out_buffer = NULL;
 
+#ifdef DECORR_PASSES_SIMD
+            // With SIMD (and blocks long enough), each pass is primed and run pass-by-pass only over
+            // the first PRIME_SAMPLES samples (all the next pass needs for its priming), and then
+            // all the passes are done together over the rest of the block (from where each one
+            // left off).
+
+            if (nterms && num_samples >= PRIME_SAMPLES * 2) {
+                struct decorr_pass chain_passes [MAX_NTERMS];
+
+                for (j = 0; j < nterms; ++j) {
+                    CLEAR (temp_decorr_pass);
+                    temp_decorr_pass.delta = wpds->delta;
+                    temp_decorr_pass.term = wpds->terms [j];
+
+                    if (temp_decorr_pass.term < 0 && !(wps->wphdr.flags & CROSS_DECORR))
+                        temp_decorr_pass.term = -3;
+
+                    decorr_stereo_pass_reverse (temp_buffer [j&1], temp_buffer [~j&1], num_samples, &temp_decorr_pass);
+
+                    if (j) {
+                        CLEARA (temp_decorr_pass.samples_A);
+                        CLEARA (temp_decorr_pass.samples_B);
+                    }
+                    else
+                        reverse_decorr (&temp_decorr_pass);
+
+                    memcpy (save_decorr_passes + j, &temp_decorr_pass, sizeof (struct decorr_pass));
+                    decorr_stereo_pass (temp_buffer [j&1], temp_buffer [~j&1], PRIME_SAMPLES, &temp_decorr_pass, 1);
+                    memcpy (chain_passes + j, &temp_decorr_pass, sizeof (struct decorr_pass));
+                }
+
+                // the first PRIME_SAMPLES outputs are in temp_buffer [nterms & 1], and the rest of
+                // the first pass's input is still in temp_buffer [0]
+
+                decorr_passes_simd (chain_passes, nterms, temp_buffer [0] + PRIME_SAMPLES * 2, num_samples - PRIME_SAMPLES, 2);
+
+                if (nterms & 1)
+                    memcpy (temp_buffer [0], temp_buffer [1], PRIME_SAMPLES * 2 * sizeof (int32_t));
+
+                out_buffer = temp_buffer [0];
+            }
+
+            if (!out_buffer)
+#endif
+            {
             for (j = 0; j < nterms; ++j) {
                 CLEAR (temp_decorr_pass);
                 temp_decorr_pass.delta = wpds->delta;
@@ -870,7 +1507,10 @@ void execute_stereo (WavpackStream *wps, int32_t *samples, int no_history, int d
                 decorr_stereo_pass (temp_buffer [j&1], temp_buffer [~j&1], num_samples, &temp_decorr_pass, 1);
             }
 
-            size = LOG2BUFFER (temp_buffer [j&1], num_samples * 2, log_limit);
+            out_buffer = temp_buffer [j&1];
+            }
+
+            size = LOG2BUFFER (out_buffer, num_samples * 2, log_limit);
 
             if (size == (uint32_t) -1 && nterms)
                 nterms >>= 1;
@@ -882,7 +1522,7 @@ void execute_stereo (WavpackStream *wps, int32_t *samples, int no_history, int d
             size += log2overhead (wpds->terms [0], nterms);
 
         if (size < best_size) {
-            memcpy (best_buffer, temp_buffer [j&1], buf_size);
+            memcpy (best_buffer, out_buffer, buf_size);
             memcpy (wps->decorr_passes, save_decorr_passes, sizeof (struct decorr_pass) * MAX_NTERMS);
             wps->num_terms = nterms;
             wps->best_decorr = c;

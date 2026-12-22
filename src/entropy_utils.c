@@ -254,6 +254,167 @@ uint32_t log2buffer (int32_t *samples, uint32_t num_samples, int limit)
 
 #endif
 
+#ifdef LOG2BUFFER_SIMD
+
+// SIMD (AVX2) version of log2buffer(), returning exactly what the x86 and x64 assembly
+// versions do (they check the limit for every non-zero sample, not just those >= 256 as the
+// C version above does). For each sample, the magnitude (plus 1/512 rounding) is reduced to
+// its top 9 significant bits so that it converts to float exactly; then bits 15-30 of the
+// float are (biased exponent << 8) | fraction index, which is the log2 except for the table
+// correction (log2_table [i] - i, 0 to 22). That correction is a degree-5 polynomial in i / 256,
+// evaluated in single precision and truncated; it matches the table exactly for all 256 indices
+// (with a margin of more than 0.008, so with or without fused multiply-adds), as checked by
+// log2_frac_check() under -DLOG2BUFFER_CHECK. There's also an SSE2 version, but it's no faster
+// than the assembly (on a Xeon), so without AVX2 it's only used if LOG2BUFFER_SSE2 is defined.
+//
+// The NEON version instead returns what the C version above does: there the limit is checked
+// only for magnitudes of 256 and up, whose log2 is at least 9 << 8, so a threshold of at least
+// that gives the same result.
+
+#include "log2_simd.h"
+
+#ifdef L2_NEON
+#define L2_LIMIT(limit) ((limit) && (limit) < (9 << 8) ? (9 << 8) : (limit))
+#define log2buffer_tail(samples,num_samples,limit,result) log2buffer_tail_c (samples, num_samples, limit, result)
+
+static uint32_t log2buffer_tail_c (int32_t *samples, uint32_t num_samples, int limit, uint32_t result)
+{
+    uint32_t tail = log2buffer (samples, num_samples, limit);
+    return tail == (uint32_t) -1 ? tail : result + tail;
+}
+#else
+#define L2_LIMIT(limit) (limit)
+
+static uint32_t log2buffer_tail (int32_t *samples, uint32_t num_samples, int limit, uint32_t result)
+{
+    while (num_samples--) {
+        uint32_t avalue = *samples < 0 ? - (uint32_t) *samples : (uint32_t) *samples;
+        int dbits, log;
+
+        samples++;
+
+        if (!avalue)
+            continue;
+
+        avalue += avalue >> 9;
+
+        if (avalue < (1 << 8))
+            dbits = nbits_table [avalue];
+        else if (avalue < (1L << 16))
+            dbits = nbits_table [avalue >> 8] + 8;
+        else if (avalue < (1L << 24))
+            dbits = nbits_table [avalue >> 16] + 16;
+        else
+            dbits = nbits_table [avalue >> 24] + 24;
+
+        log = (dbits << 8) + log2_table [(dbits > 9 ? avalue >> (dbits - 9) : avalue << (9 - dbits)) & 0xff];
+        result += log;
+
+        if (limit && log >= limit)
+            return (uint32_t) -1;
+    }
+
+    return result;
+}
+#endif
+
+#ifdef L2_TBL16
+
+// AArch64: 16 samples at a time (see log2_x16())
+
+uint32_t log2buffer_simd (int32_t *samples, uint32_t num_samples, int limit)
+{
+    int32x4_t sum = vdupq_n_s32 (0), maxlog = sum;
+    uint32_t count = num_samples / 16;
+    int vlimit = L2_LIMIT (limit);
+    L2Table tb;
+
+    if (!count)
+        return log2buffer (samples, num_samples, limit);
+
+    log2_table_init (&tb);
+
+    while (count) {
+        uint32_t chunk = count < 4 ? count : 4;
+
+        count -= chunk;
+
+        while (chunk--) {
+            int32x4_t l0, l1, l2, l3;
+
+            log2_x16 (&tb, vld1q_s32 (samples), vld1q_s32 (samples + 4), vld1q_s32 (samples + 8), vld1q_s32 (samples + 12), &l0, &l1, &l2, &l3);
+            samples += 16;
+            sum = vaddq_s32 (sum, vaddq_s32 (vaddq_s32 (l0, l1), vaddq_s32 (l2, l3)));
+            maxlog = vmaxq_s32 (maxlog, vmaxq_s32 (vmaxq_s32 (l0, l1), vmaxq_s32 (l2, l3)));
+        }
+
+        if (vlimit && L2_ANY (L2_CMPGT (maxlog, L2_SET1 (vlimit - 1))))     // (every 64 samples)
+            return (uint32_t) -1;
+    }
+
+    return log2buffer_tail (samples, num_samples % 16, limit, L2_HSUM (sum));
+}
+
+#else
+
+uint32_t log2buffer_simd (int32_t *samples, uint32_t num_samples, int limit)
+{
+    L2_T sum = L2_ZERO (), maxlog = L2_ZERO ();
+    uint32_t count = num_samples / L2_W;
+    int vlimit = L2_LIMIT (limit);
+
+    while (count) {
+        uint32_t chunk = count < 16 ? count : 16;
+
+        count -= chunk;
+
+        while (chunk--) {
+            L2_T log = log2_lanes (L2_LOAD (samples));
+
+            samples += L2_W;
+            sum = L2_ADD (sum, log);
+            maxlog = L2_MAX (maxlog, log);
+        }
+
+        if (vlimit && L2_ANY (L2_CMPGT (maxlog, L2_SET1 (vlimit - 1))))     // (every 16 vectors)
+            return (uint32_t) -1;
+    }
+
+    return log2buffer_tail (samples, num_samples % L2_W, limit, L2_HSUM (sum));
+}
+
+#endif
+
+#ifdef LOG2BUFFER_CHECK
+
+// returns the number of fraction indices (of 256) where the polynomial doesn't match the table
+
+int log2_frac_check (void)
+{
+    int i, j, bad = 0;
+
+    for (i = 0; i < 256; i += L2_W) {
+        int32_t vals [L2_W], logs [L2_W];
+
+        for (j = 0; j < L2_W; ++j)
+            vals [j] = (256 + i + j) << 4;      // 13 significant bits, index i + j
+
+        L2_STORE (logs, log2_lanes (L2_LOAD (vals)));
+        for (j = 0; j < L2_W; ++j) {
+            uint32_t a = (uint32_t) vals [j] + ((uint32_t) vals [j] >> 9);
+            int dbits = 32 - __builtin_clz (a);
+
+            if (logs [j] != (dbits << 8) + log2_table [(a >> (dbits - 9)) & 0xff])
+                bad++;
+        }
+    }
+
+    return bad;
+}
+
+#endif
+#endif
+
 // This function returns the log2 for the specified 32-bit signed value.
 // All input values are valid and the return values are in the range of
 // +/- 8192.
