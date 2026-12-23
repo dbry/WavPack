@@ -276,7 +276,8 @@ int ParseRiffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpack
                 return WAVPACK_SOFT_ERROR;
             }
 
-            if (infilesize && !(config->qmode & QMODE_IGNORE_LENGTH) && infilesize - data_chunk_size > 16777216) {
+            if (infilesize && !(config->qmode & QMODE_IGNORE_LENGTH) &&
+                (data_chunk_size < 0 || infilesize - data_chunk_size > 16777216)) {
                 error_line ("this .WAV file has over 16 MB of extra RIFF data, probably is corrupt!");
                 return WAVPACK_SOFT_ERROR;
             }

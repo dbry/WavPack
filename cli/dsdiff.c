@@ -90,7 +90,8 @@ int ParseDsdiffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpa
     WavpackBigEndianToNative (&dff_file_header, DFFFileHeaderFormat);
 
     if (infilesize && !(config->qmode & QMODE_IGNORE_LENGTH) &&
-        dff_file_header.ckDataSize && dff_file_header.ckDataSize + 1 && dff_file_header.ckDataSize + 12 != infilesize) {
+        (dff_file_header.ckDataSize < -1 ||
+        (dff_file_header.ckDataSize > 0 && dff_file_header.ckDataSize != infilesize - 12))) {
             error_line ("%s is not a valid .DFF file (by total size)!", infilename);
             return WAVPACK_SOFT_ERROR;
     }
