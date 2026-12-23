@@ -68,7 +68,7 @@ int ParseWave64HeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpa
     WavpackLittleEndianToNative (&filehdr, Wave64ChunkHeaderFormat);
 
     if (infilesize && !(config->qmode & QMODE_IGNORE_LENGTH) &&
-        filehdr.ckSize && filehdr.ckSize + 1 && filehdr.ckSize != infilesize) {
+        (filehdr.ckSize < -1 || (filehdr.ckSize > 0 && filehdr.ckSize != infilesize))) {
             error_line ("%s is not a valid .W64 file!", infilename);
             return WAVPACK_SOFT_ERROR;
     }

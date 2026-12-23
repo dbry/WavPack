@@ -485,7 +485,8 @@ int ParseCaffHeaderConfig (FILE *infile, char *infilename, char *fourcc, Wavpack
                     total_samples = -1;
             }
             else {
-                if (infilesize && infilesize - caf_chunk_header.mChunkSize > 16777216) {
+                if (caf_chunk_header.mChunkSize < 0 ||
+                    (infilesize && infilesize - caf_chunk_header.mChunkSize > 16777216)) {
                     error_line (".CAF file %s has over 16 MB of extra CAFF data, probably is corrupt!", infilename);
                     return WAVPACK_SOFT_ERROR;
                 }
