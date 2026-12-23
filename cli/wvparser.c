@@ -280,7 +280,19 @@ int main (int argc, char **argv)
 
 	if (wphdr.ckSize > sizeof (WavpackHeader) - 8) {
 	    uint32_t block_size = wphdr.ckSize + 8;
-	    char *block_buff = malloc (block_size);
+	    char *block_buff;
+
+            if (block_size < sizeof (WavpackHeader)) {
+                printf ("\nerror: block size overflow!\n");
+                return 1;
+            }
+
+	    block_buff = malloc (block_size);
+
+            if (!block_buff) {
+                printf ("\nerror: unable to allocate memory for block!\n");
+                return 1;
+            }
 
             memcpy (block_buff, &wphdr, sizeof (WavpackHeader));
 	    read_bytes (block_buff + sizeof (WavpackHeader), block_size - sizeof (WavpackHeader));
