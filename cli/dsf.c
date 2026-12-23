@@ -82,8 +82,9 @@ int ParseDsfHeaderConfig (FILE *infile, char *infilename, char *fourcc, WavpackC
     if (debug_logging_mode)
         error_line ("file header lengths = %lld, %lld, %lld", file_chunk.ckSize, file_chunk.fileSize, file_chunk.metaOffset);
 
-    if (infilesize && !(config->qmode & QMODE_IGNORE_LENGTH) &&
-        (file_chunk.fileSize < -1 || (file_chunk.fileSize > 0 && file_chunk.fileSize != infilesize))) {
+    if (file_chunk.ckSize != sizeof (DSFFileChunk) ||
+        (infilesize && !(config->qmode & QMODE_IGNORE_LENGTH) &&
+        (file_chunk.fileSize < -1 || (file_chunk.fileSize > 0 && file_chunk.fileSize != infilesize)))) {
             error_line ("%s is not a valid .DSF file (by total size)!", infilename);
             return WAVPACK_SOFT_ERROR;
     }
@@ -136,6 +137,11 @@ int ParseDsfHeaderConfig (FILE *infile, char *infilename, char *fourcc, WavpackC
     }
 
     WavpackLittleEndianToNative (&chunk_header, DSFChunkHeaderFormat);
+
+    if (chunk_header.ckSize < (int64_t) sizeof (DSFChunkHeader)) {
+        error_line ("%s is not a valid .DSF file!", infilename);
+        return WAVPACK_SOFT_ERROR;
+    }
 
     total_samples = format_chunk.sampleCount;
     total_blocks = total_samples / (format_chunk.blockSize * 8);
