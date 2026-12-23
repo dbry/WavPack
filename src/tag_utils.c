@@ -410,7 +410,15 @@ static int get_id3_tag_item_indexed (M_Tag *m_tag, int index, char *item, int si
 static int append_ape_tag_item (WavpackContext *wpc, const char *item, const char *value, int vsize, int type)
 {
     M_Tag *m_tag = &wpc->m_tag;
-    int isize = (int) strlen (item);
+    size_t item_len = strlen (item);
+    int isize;
+
+    if (vsize < 0 || vsize > APE_TAG_MAX_LENGTH || item_len > APE_TAG_MAX_LENGTH) {
+        strcpy (wpc->error_message, "APEv2 tag exceeds maximum allowed length!");
+        return FALSE;
+    }
+
+    isize = (int) item_len;
 
     if (!m_tag->ape_tag_hdr.ID [0]) {
         memcpy (m_tag->ape_tag_hdr.ID, "APETAGEX", sizeof (m_tag->ape_tag_hdr.ID));
@@ -423,6 +431,15 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
     if (m_tag->ape_tag_hdr.ID [0] == 'A') {
         int new_item_len = vsize + isize + 9, flags = type << 1;
         unsigned char *p;
+
+        // the item count comes from the tag header of an existing file and is
+        // not otherwise validated, so reject counts that cannot be legitimate
+        // (and would overflow when incremented below)
+
+        if (m_tag->ape_tag_hdr.item_count < 0 || m_tag->ape_tag_hdr.item_count >= APE_TAG_MAX_LENGTH) {
+            strcpy (wpc->error_message, "invalid APEv2 tag item count!");
+            return FALSE;
+        }
 
         if (m_tag->ape_tag_hdr.length + new_item_len > APE_TAG_MAX_LENGTH) {
             strcpy (wpc->error_message, "APEv2 tag exceeds maximum allowed length!");
