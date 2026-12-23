@@ -204,6 +204,8 @@ static int ImportID3v2_syncsafe (WavpackContext *wpc, unsigned char *tag_data, i
 
             if (num_segments == -1) {
                 sprintf (error, "invalid %s tag (undefined character encoding)", tag_type);
+                free (utf8_string);
+                free (frame_body);
                 return -1;
             }
 
@@ -235,6 +237,8 @@ static int ImportID3v2_syncsafe (WavpackContext *wpc, unsigned char *tag_data, i
 
                 if (wpc && !WavpackAppendTagItemNoDups (wpc, (char *) utf8_string, (char *) utf8_value, value_length)) {
                     strcpy (error, WavpackGetErrorMessage (wpc));
+                    free (utf8_string);
+                    free (frame_body);
                     return -1;
                 }
 
@@ -248,6 +252,8 @@ static int ImportID3v2_syncsafe (WavpackContext *wpc, unsigned char *tag_data, i
 
                         if (wpc && !WavpackAppendTagItemNoDups (wpc, text_tag_table [i].ape_item, (char *) utf8_string, value_length)) {
                             strcpy (error, WavpackGetErrorMessage (wpc));
+                            free (utf8_string);
+                            free (frame_body);
                             return -1;
                         }
 
@@ -269,6 +275,8 @@ static int ImportID3v2_syncsafe (WavpackContext *wpc, unsigned char *tag_data, i
 
                     if (wpc && !WavpackAppendTagItemNoDups (wpc, "Comment", (char *) utf8_string + 1, value_length)) {
                         strcpy (error, WavpackGetErrorMessage (wpc));
+                        free (utf8_string);
+                        free (frame_body);
                         return -1;
                     }
 
@@ -293,11 +301,13 @@ static int ImportID3v2_syncsafe (WavpackContext *wpc, unsigned char *tag_data, i
 
             if (frame_bytes < 0) {
                 sprintf (error, "invalid %s tag (unterminated picture mime type)", tag_type);
+                free (frame_body);
                 return -1;
             }
 
             if (frame_bytes == 0) {
                 sprintf (error, "invalid %s tag (no picture type)", tag_type);
+                free (frame_body);
                 return -1;
             }
 
@@ -318,16 +328,19 @@ static int ImportID3v2_syncsafe (WavpackContext *wpc, unsigned char *tag_data, i
                 }
             else {
                 sprintf (error, "invalid %s tag (unknown APIC character encoding)", tag_type);
+                free (frame_body);
                 return -1;
             }
 
             if (frame_bytes < 0) {
                 sprintf (error, "invalid %s tag (unterminated picture description)", tag_type);
+                free (frame_body);
                 return -1;
             }
 
             if (frame_bytes < 2) {
                 sprintf (error, "invalid %s tag (no picture data)", tag_type);
+                free (frame_body);
                 return -1;
             }
 
@@ -355,6 +368,8 @@ static int ImportID3v2_syncsafe (WavpackContext *wpc, unsigned char *tag_data, i
 
                 if (wpc && !WavpackAppendBinaryTagItem (wpc, item, binary_tag_image, binary_tag_size)) {
                     strcpy (error, WavpackGetErrorMessage (wpc));
+                    free (binary_tag_image);
+                    free (frame_body);
                     return -1;
                 }
 
