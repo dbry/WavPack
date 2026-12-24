@@ -420,7 +420,16 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
         // catch the error situation where we have only one channel but run into a stereo block
         // (this avoids overwriting the caller's buffer)
         else if (!(wps->wphdr.flags & MONO_FLAG) && (num_channels == 1 || wpc->reduced_channels == 1)) {
-            memset (bptr, 0, samples_to_unpack * sizeof (*bptr));
+            if (wps->wphdr.flags & DSD_FLAG) {
+                int samples_to_zero = samples_to_unpack;
+                int32_t *zptr = bptr;
+
+                while (samples_to_zero--)
+                    *zptr++ = 0x55;
+            }
+            else
+                memset (bptr, 0, samples_to_unpack * sizeof (*bptr));
+
             wps->sample_index += samples_to_unpack;
             wpc->crc_errors++;
         }
