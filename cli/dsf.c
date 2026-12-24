@@ -146,7 +146,7 @@ int ParseDsfHeaderConfig (FILE *infile, char *infilename, char *fourcc, WavpackC
 
     if (debug_logging_mode) {
         error_line ("leftover samples = %lld, leftover bits = %d", leftover_samples, (int)(leftover_samples % 8));
-        error_line ("data chunk size (specified) = %lld", chunk_header.ckSize);
+        error_line ("data chunk size (specified, with header) = %lld", chunk_header.ckSize);
         error_line ("data chunk size (calculated) = %lld", total_blocks * DSF_BLOCKSIZE * format_chunk.numChannels);
     }
 
