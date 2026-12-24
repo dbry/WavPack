@@ -2379,7 +2379,7 @@ static int unpack_dsd_audio (WavpackContext *wpc, FILE *outfile, int qmode, unsi
 
                 if (qmode & QMODE_DSD_LSB_FIRST)
                     while (scount--)
-                        *dptr++ = bit_reverse_table [*sptr++];
+                        *dptr++ = bit_reverse_table [*sptr++ & 0xff];
                 else
                     while (scount--)
                         *dptr++ = *sptr++;

@@ -3743,7 +3743,7 @@ static int repack_audio (WavpackContext *outfile, WavpackContext *infile, unsign
 
                     if (qmode & QMODE_DSD_LSB_FIRST)
                         while (scount--)
-                            *dptr++ = bit_reverse_table [*sptr++];
+                            *dptr++ = bit_reverse_table [*sptr++ & 0xff];
                     else
                         while (scount--)
                             *dptr++ = *sptr++;
@@ -3958,7 +3958,7 @@ static int verify_audio (char *infilename, unsigned char *md5_digest_source)
 
                         if (qmode & QMODE_DSD_LSB_FIRST)
                             while (scount--)
-                                *dptr++ = bit_reverse_table [*sptr++];
+                                *dptr++ = bit_reverse_table [*sptr++ & 0xff];
                         else
                             while (scount--)
                                 *dptr++ = *sptr++;
