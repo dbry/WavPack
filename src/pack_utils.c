@@ -1711,20 +1711,19 @@ static void *pack_samples_work (void *context, void *worker)
 
     wps->result = pack_stream_block (wps);
 
-    workerSync (worker);    // the rest must be done single-threaded
+    // Wait for any earlier jobs to finish, so that the jobs finish (and so arrive at
+    // handle_completed_blocks() to be written) in the order they were enqueued.
 
-    if (!wps->result)
-        strcpy (((WavpackContext *) wps->wpc)->error_message, "output buffer overflowed!");
-
-    wps->result = write_stream_block (wps, wps->result);
+    workerSync (worker);
 
     return wps;
 }
 
-// If there are streams that have completed the packing and writing operations, handle
-// the final steps that must be done on the main thread, including freeing the workerData
-// structure that was originally enqueued. Depending on the "wait_all_blocks" parameter,
-// this will return either as soon all the currently finished jobs have been processed
+// If there are streams that have completed the packing operation, handle the final steps
+// that must be done on the main thread, including writing the blocks (so that the user's
+// block output callback is always called on their thread) and freeing any stream copies.
+// Depending on the "wait_all_blocks" parameter, this will return either as soon as all
+// the currently finished jobs have been processed
 // or once all running jobs have finished and processed. The "result" status passes
 // through here and indicates that one of the two possible errors occurred: the output
 // buffer overflowed or the write callback (to the user) failed.
@@ -1736,6 +1735,11 @@ static int handle_completed_blocks (WavpackContext *wpc, int wait_all_blocks, in
 
         while (workersGetNextFinishedJob (wpc->workers, (void **) &wps, wait_all_blocks)) {
             WavpackStream *parent = wpc->streams [wps->stream_index];
+
+            if (!wps->result)
+                strcpy (wpc->error_message, "output buffer overflowed!");
+
+            wps->result = write_stream_block (wps, wps->result);
 
             if (wps->decorr_passes [0].term)
                 parent->delta_decay = (float)((parent->delta_decay * 2.0 + wps->decorr_passes [0].delta) / 3.0);
