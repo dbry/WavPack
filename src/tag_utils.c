@@ -25,6 +25,7 @@
 #endif
 #endif
 
+static int verify_ape_tag_integrity (M_Tag *m_tag);
 static int get_ape_tag_item (M_Tag *m_tag, const char *item, char *value, int size, int type);
 static int get_id3_tag_item (M_Tag *m_tag, const char *item, char *value, int size);
 static int get_ape_tag_item_indexed (M_Tag *m_tag, int index, char *item, int size, int type);
@@ -233,6 +234,27 @@ int WavpackWriteTag (WavpackContext *wpc)
 
 ////////////////////////// local static functions /////////////////////////////
 
+static int verify_ape_tag_integrity (M_Tag *m_tag)
+{
+    unsigned char *p = m_tag->ape_tag_data;
+    unsigned char *q = p + m_tag->ape_tag_hdr.length - sizeof (APE_Tag_Hdr);
+    int i;
+
+    for (i = 0; i < m_tag->ape_tag_hdr.item_count && q - p > 8; ++i) {
+        int vsize, isize;
+
+        vsize = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 8;    // skip flags
+        for (isize = 0; p + isize < q && p[isize]; ++isize);
+
+        if (vsize < 0 || vsize > m_tag->ape_tag_hdr.length || p + isize + vsize + 1 > q)
+           return 0;
+
+        p += isize + vsize + 1;
+    }
+
+    return i == m_tag->ape_tag_hdr.item_count && q == p;
+}
+
 static int get_ape_tag_item (M_Tag *m_tag, const char *item, char *value, int size, int type)
 {
     unsigned char *p = m_tag->ape_tag_data;
@@ -412,6 +434,11 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
     M_Tag *m_tag = &wpc->m_tag;
     int isize = (int) strlen (item);
 
+    if (vsize < 0 || vsize > APE_TAG_MAX_LENGTH) {
+        strcpy (wpc->error_message, "failure appending invalid tag item!");
+        return FALSE;
+    }
+
     if (!m_tag->ape_tag_hdr.ID [0]) {
         memcpy (m_tag->ape_tag_hdr.ID, "APETAGEX", sizeof (m_tag->ape_tag_hdr.ID));
         m_tag->ape_tag_hdr.version = 2000;
@@ -423,6 +450,11 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
     if (m_tag->ape_tag_hdr.ID [0] == 'A') {
         int new_item_len = vsize + isize + 9, flags = type << 1;
         unsigned char *p;
+
+        if (m_tag->ape_tag_data && !verify_ape_tag_integrity (m_tag)) {
+            strcpy (wpc->error_message, "failure appending item to invalid APEv2 tag!");
+            return FALSE;
+        }
 
         if (m_tag->ape_tag_hdr.length + new_item_len > APE_TAG_MAX_LENGTH) {
             strcpy (wpc->error_message, "APEv2 tag exceeds maximum allowed length!");
