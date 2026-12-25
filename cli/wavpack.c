@@ -40,6 +40,7 @@
 
 #include "wavpack.h"
 #include "utils.h"
+#include "sandbox.h"
 #include "md5.h"
 
 #if (defined(__GNUC__) || defined(__sun)) && !defined(_WIN32)
@@ -339,6 +340,9 @@ static int pause_mode, drop_mode;
 
 static FILE *wild_fopen (char *filename, const char *mode);
 static int pack_file (char *infilename, char *outfilename, char *out2filename, const WavpackConfig *config);
+#ifdef HAVE_SANDBOX
+static void enter_sandbox (char **infilenames, int num_files, char *outfilename, char *out2filename, int outpath, int addext);
+#endif
 static int pack_audio (WavpackContext *wpc, FILE *infile, int qmode, unsigned char *new_order, unsigned char *md5_digest_source);
 static int pack_dsd_audio (WavpackContext *wpc, FILE *infile, int qmode, unsigned char *new_order, unsigned char *md5_digest_source);
 static int repack_file (char *infilename, char *outfilename, char *out2filename, const WavpackConfig *config);
@@ -1374,6 +1378,10 @@ int main (int argc, char **argv)
 
         addext = !outfilename || outpath || !filespec_ext (outfilename);
 
+#ifdef HAVE_SANDBOX
+        enter_sandbox (matches, num_files, outfilename, out2filename, outpath, addext);
+#endif
+
         // loop through and process files in list
 
         for (file_index = 0; file_index < num_files; ++file_index) {
@@ -1555,6 +1563,77 @@ static int write_block (void *id, void *data, int32_t length)
 
     return TRUE;
 }
+
+#ifdef HAVE_SANDBOX
+
+// Before we start parsing the source files, limit ourselves to reading them and
+// (unless we're writing to stdout) writing to the directories where the output goes.
+
+static void enter_sandbox (char **infilenames, int num_files, char *outfilename, char *out2filename, int outpath, int addext)
+{
+    int i;
+
+    for (i = 0; i < num_files; ++i) {
+        char *infilename = infilenames [i], *name;
+
+        if (*infilename != '-') {
+            sandbox_allow_input (infilename);
+
+            // WavPack files can also be a source, and those might have a correction file
+
+            if (filespec_ext (infilename) && !stricmp (filespec_ext (infilename), ".wv")) {
+                name = malloc (strlen (infilename) + 10);
+                strcpy (name, infilename);
+                strcat (name, "c");
+                sandbox_allow_input (name);
+                free (name);
+            }
+
+            if (delete_source)
+                sandbox_allow_delete (infilename);
+        }
+
+        if (outfilename && *outfilename == '-')
+            continue;
+
+        // this is how the output filenames are generated for each file
+
+        name = malloc ((outfilename ? strlen (outfilename) : 0) + strlen (infilename) +
+            (out2filename ? strlen (out2filename) : 0) + 10);
+
+        strcpy (name, outfilename ? outfilename : infilename);
+
+        if (outpath)
+            strcat (name, filespec_name (infilename));
+
+        if ((outpath || !outfilename) && filespec_ext (name))
+            *filespec_ext (name) = '\0';
+
+        if (addext)
+            strcat (name, ".wv");
+
+        sandbox_allow_output (name);
+
+        // this is the correction file (or an obsolete one), always in the same directory
+
+        if (out2filename)
+            strcpy (filespec_name (name) ? filespec_name (name) : name, filespec_name (out2filename));
+
+        if (filespec_ext (name))
+            *filespec_ext (name) = '\0';
+
+        strcat (name, ".wvc");
+        sandbox_allow_output (name);
+        free (name);
+    }
+
+    if (import_id3)
+        iconv_open ("UTF-8", "ISO-8859-1");     // the conversion might have to be loaded from a file
+
+    sandbox_enter ();
+}
+
+#endif
 
 // Special version of fopen() that allows a wildcard specification for the
 // filename. If a wildcard is specified, then it must match 1 and only 1

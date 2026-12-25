@@ -50,6 +50,7 @@
 
 #include "wavpack.h"
 #include "utils.h"
+#include "sandbox.h"
 #include "md5.h"
 
 #ifdef _WIN32
@@ -272,6 +273,9 @@ static int pause_mode, drop_mode;
 static void add_tag_extraction_to_list (char *spec);
 static void parse_sample_time_index (struct sample_time_index *dst, char *src);
 static int unpack_file (char *infilename, char *outfilename, int add_extension);
+#ifdef HAVE_SANDBOX
+static void enter_sandbox (char **infilenames, int num_files, char *outfilename, int outpath, int add_extension, int verify_only);
+#endif
 static int quick_verify_file (char *infilename, int verbose);
 static void display_progress (double file_progress);
 
@@ -910,6 +914,10 @@ int main(int argc, char **argv)
 
         add_extension = !outfilename || outpath || !filespec_ext (outfilename);
 
+#ifdef HAVE_SANDBOX
+        enter_sandbox (matches, num_files, outfilename, outpath, add_extension, verify_only);
+#endif
+
         // loop through and process files in list
 
         for (file_index = 0; file_index < num_files; ++file_index) {
@@ -1012,6 +1020,86 @@ int main(int argc, char **argv)
     free_commandline_arguments_utf8(&argc_utf8, &argv_utf8);
     if (pause_mode) do_pause_mode ();
     return ret;
+}
+
+#endif
+
+#ifdef HAVE_SANDBOX
+
+// Before we start parsing the WavPack files, limit ourselves to reading them and
+// (unless we're only verifying, displaying something or writing to stdout) writing
+// to the directories where the output goes.
+
+static void enter_sandbox (char **infilenames, int num_files, char *outfilename, int outpath, int add_extension, int verify_only)
+{
+    int file_output = !verify_only && (!no_audio_decode || num_tag_extractions) && (!outfilename || *outfilename != '-');
+    int i, j;
+
+    for (i = 0; i < num_files; ++i) {
+        char *infilename = infilenames [i], *name;
+
+        if (*infilename != '-') {
+            sandbox_allow_input (infilename);
+
+            if (!ignore_wvc) {
+                name = malloc (strlen (infilename) + 10);
+                strcpy (name, infilename);
+                strcat (name, "c");
+                sandbox_allow_input (name);
+                free (name);
+            }
+
+            if (delete_source)
+                sandbox_allow_delete (infilename);
+        }
+
+        if (!file_output)
+            continue;
+
+        // this is how the output filenames are generated for each file
+
+        name = malloc ((outfilename ? strlen (outfilename) : 0) + strlen (infilename) + 10);
+        strcpy (name, outfilename ? outfilename : infilename);
+
+        if (outpath)
+            strcat (name, filespec_name (infilename));
+
+        if ((outpath || !outfilename) && filespec_ext (name))
+            *filespec_ext (name) = '\0';
+
+        if (add_extension)
+            sandbox_allow_output_base (name);
+        else
+            sandbox_allow_output (name);
+
+        // extracted tags are written next to that, but may be specified with a path
+
+        for (j = 0; j < num_tag_extractions; ++j) {
+            char *spec = strchr (tag_extractions [j], '=');
+
+            if (spec && strchr (spec, '/') && filespec_name (name)) {
+                char *tag_name = malloc (strlen (name) + strlen (spec) + 10), *cp;
+
+                strcpy (tag_name, name);
+                strcpy (cp = filespec_name (tag_name), spec + 1);
+
+                if ((cp = strchr (cp, '%')) != NULL)    // stop where a tag or file name gets inserted
+                    *cp = '\0';
+
+                sandbox_allow_output (tag_name);
+                free (tag_name);
+            }
+        }
+
+        free (name);
+    }
+
+    // displaying tags requires the user's character set, which might be in a file
+
+    setlocale (LC_CTYPE, "");
+    iconv_open ("", "UTF-8");
+
+    sandbox_enter ();
 }
 
 #endif
