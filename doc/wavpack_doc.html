@@ -591,6 +591,15 @@ a:hover {
      there might be fields in the original tag that are not copied to the APEv2 tag.
 				</p>
 
+    <p>
+     WavPack preserves a WAV file's RIFF LIST/INFO chunk by default so that WvUnpack
+     can restore the original file. However, <b>--import-id3</b> does not copy these
+     fields to the APEv2 tag. To make them visible to tag readers, enter the values
+     manually. For example, this command sets three fields and lists the resulting tag.
+     <br/>
+     <b><tt>wvtag -w "Artist=Example Artist" -w "Album=Example Album" -w "Title=Example Title" -l track.wv</tt></b>
+    </p>
+
 				<p>
 					<b><tt>-j&lt;n&gt; = joint-stereo override (0 = left/right, 1 = mid/side)</tt></b>
 				</p>
