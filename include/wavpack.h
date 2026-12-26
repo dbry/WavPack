@@ -303,6 +303,10 @@ extern "C" {
 
 #define MAX_WAVPACK_SAMPLES ((1LL << 40) - 257)
 
+// The "error" buffer passed to the WavpackOpen*() functions below must be
+// at least this large; error messages are truncated to fit it.
+#define WAVPACK_ERROR_MESSAGE_SIZE 80
+
 WavpackContext *WavpackOpenRawDecoder (
     void *main_data, int32_t main_size,
     void *corr_data, int32_t corr_size,

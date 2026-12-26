@@ -41,7 +41,7 @@ WavpackContext *WavpackOpenFileInputEx64 (WavpackStreamReader64 *reader, void *w
     uint32_t bcount;
 
     if (!wpc) {
-        if (error) strcpy (error, "can't allocate memory");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "can't allocate memory");
         return NULL;
     }
 
@@ -62,14 +62,14 @@ WavpackContext *WavpackOpenFileInputEx64 (WavpackStreamReader64 *reader, void *w
         wpc->reader->set_pos_abs (wpc->wv_in, 0);
 
         if ((flags & OPEN_EDIT_TAGS) && !editable_tag (&wpc->m_tag)) {
-            if (error) strcpy (error, "can't edit tags located at the beginning of files!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "can't edit tags located at the beginning of files!");
             return WavpackCloseFile (wpc);
         }
     }
 #endif
 
     if (wpc->reader->read_bytes (wpc->wv_in, &first_byte, 1) != 1) {
-        if (error) strcpy (error, "can't read all of WavPack file!");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "can't read all of WavPack file!");
         return WavpackCloseFile (wpc);
     }
 
@@ -79,20 +79,20 @@ WavpackContext *WavpackOpenFileInputEx64 (WavpackStreamReader64 *reader, void *w
 #ifdef ENABLE_LEGACY
         return open_file3 (wpc, error);
 #else
-        if (error) strcpy (error, "this legacy WavPack file is deprecated, use version 4.80.0 to transcode");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "this legacy WavPack file is deprecated, use version 4.80.0 to transcode");
         return WavpackCloseFile (wpc);
 #endif
     }
 
     wpc->streams = (WavpackStream **)(malloc ((wpc->num_streams = 1) * sizeof (wpc->streams [0])));
     if (!wpc->streams) {
-        if (error) strcpy (error, "can't allocate memory");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "can't allocate memory");
         return WavpackCloseFile (wpc);
     }
 
     wpc->streams [0] = wps = (WavpackStream *)calloc (1, sizeof (WavpackStream));
     if (!wps) {
-        if (error) strcpy (error, "can't allocate memory");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "can't allocate memory");
         return WavpackCloseFile (wpc);
     }
 
@@ -105,20 +105,20 @@ WavpackContext *WavpackOpenFileInputEx64 (WavpackStreamReader64 *reader, void *w
 
         if (bcount == (uint32_t) -1 ||
             (!wps->wphdr.block_samples && num_blocks++ > 16)) {
-                if (error) strcpy (error, "not compatible with this version of WavPack file!");
+                if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not compatible with this version of WavPack file!");
                 return WavpackCloseFile (wpc);
         }
 
         wpc->filepos += bcount;
         wps->blockbuff = (unsigned char *)malloc (wps->wphdr.ckSize + 8);
         if (!wps->blockbuff) {
-            if (error) strcpy (error, "can't allocate memory");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "can't allocate memory");
             return WavpackCloseFile (wpc);
         }
         memcpy (wps->blockbuff, &wps->wphdr, 32);
 
         if (wpc->reader->read_bytes (wpc->wv_in, wps->blockbuff + 32, wps->wphdr.ckSize - 24) != wps->wphdr.ckSize - 24) {
-            if (error) strcpy (error, "can't read all of WavPack file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "can't read all of WavPack file!");
             return WavpackCloseFile (wpc);
         }
 
@@ -168,12 +168,12 @@ WavpackContext *WavpackOpenFileInputEx64 (WavpackStreamReader64 *reader, void *w
         }
 
         if (wpc->wvc_flag && !read_wvc_block (wpc, 0)) {
-            if (error) strcpy (error, "not compatible with this version of correction file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not compatible with this version of correction file!");
             return WavpackCloseFile (wpc);
         }
 
         if (!wps->init_done && !unpack_init (wpc, 0)) {
-            if (error) strcpy (error, wpc->error_message [0] ? wpc->error_message :
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", wpc->error_message [0] ? wpc->error_message :
                 "not compatible with this version of WavPack file!");
 
             return WavpackCloseFile (wpc);
@@ -212,11 +212,11 @@ WavpackContext *WavpackOpenFileInputEx64 (WavpackStreamReader64 *reader, void *w
             wpc->config.bits_per_sample = 24;
         }
         else {
-            if (error) strcpy (error, "WavPack DSD file handling not enabled by application!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "WavPack DSD file handling not enabled by application!");
             return WavpackCloseFile (wpc);
         }
 #else
-        if (error) strcpy (error, "WavPack library not built with DSD file support!");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "WavPack library not built with DSD file support!");
         return WavpackCloseFile (wpc);
 #endif
     }
@@ -356,7 +356,7 @@ int unpack_init (WavpackContext *wpc, int stream)
 
     if (wps->wphdr.block_samples && ((wps->wphdr.flags & DSD_FLAG) ? !wps->dsd.ready : !bs_is_open (&wps->wvbits))) {
         if (bs_is_open (&wps->wvcbits))
-            strcpy (wpc->error_message, "can't unpack correction files alone!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't unpack correction files alone!");
 
         wps->mute_error = TRUE;
         return FALSE;
@@ -828,7 +828,7 @@ static int process_metadata (WavpackContext *wpc, WavpackMetadata *wpmd, int str
 #ifdef ENABLE_DSD
             return init_dsd_block (wps, wpmd);
 #else
-            strcpy (wpc->error_message, "WavPack library not built with DSD file support!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "WavPack library not built with DSD file support!");
             return FALSE;
 #endif
 

@@ -181,7 +181,7 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
 
                 if (wpc->reader->read_bytes (wpc->wv_in, wps->blockbuff + 32, wps->wphdr.ckSize - 24) !=
                     wps->wphdr.ckSize - 24) {
-                        strcpy (wpc->error_message, "can't read all of last block!");
+                        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't read all of last block!");
                         wps->wphdr.block_samples = 0;
                         wps->wphdr.ckSize = 24;
                         break;
@@ -241,7 +241,7 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
             samples_to_unpack = (uint32_t) (GET_BLOCK_INDEX (wps->wphdr) - wps->sample_index);
 
             if (!samples_to_unpack || samples_to_unpack > 262144) {
-                strcpy (wpc->error_message, "discontinuity found, aborting file!");
+                snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "discontinuity found, aborting file!");
                 wps->wphdr.block_samples = 0;
                 wps->wphdr.ckSize = 24;
                 break;
@@ -480,7 +480,7 @@ uint32_t WavpackUnpackSamples (WavpackContext *wpc, int32_t *buffer, uint32_t sa
         }
 
         if (file_done) {
-            strcpy (wpc->error_message, "can't read all of last block!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't read all of last block!");
             break;
         }
 
