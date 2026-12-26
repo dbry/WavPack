@@ -67,7 +67,7 @@ void WavpackSetFileInformation (WavpackContext *wpc, char *file_extension, unsig
 {
     if (file_extension && strlen (file_extension) < sizeof (wpc->file_extension)) {
         add_to_metadata (wpc, file_extension, (uint32_t) strlen (file_extension), ID_ALT_EXTENSION);
-        strcpy (wpc->file_extension, file_extension);
+        memcpy (wpc->file_extension, file_extension, strlen (file_extension) + 1);
     }
 
     wpc->file_format = file_format;
@@ -205,22 +205,22 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
     int stream_index, i;
 
     if (config->sample_rate <= 0) {
-        strcpy (wpc->error_message, "sample rate cannot be zero or negative!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "sample rate cannot be zero or negative!");
         return FALSE;
     }
 
     if (!total_samples || total_samples > MAX_WAVPACK_SAMPLES || total_samples < -1) {
-        strcpy (wpc->error_message, "invalid total sample count!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "invalid total sample count!");
         return FALSE;
     }
 
     if (num_chans <= 0 || num_chans > WAVPACK_MAX_CHANS) {
-        strcpy (wpc->error_message, "invalid channel count!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "invalid channel count!");
         return FALSE;
     }
 
     if (config->block_samples && (config->block_samples < 16 || config->block_samples > 131072)) {
-        strcpy (wpc->error_message, "invalid custom block samples!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "invalid custom block samples!");
         return FALSE;
     }
 
@@ -244,7 +244,7 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
 
         // most options that don't apply to DSD we can simply ignore for now, but NOT hybrid mode!
         if (config->flags & CONFIG_HYBRID_FLAG) {
-            strcpy (wpc->error_message, "hybrid mode not available for DSD!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "hybrid mode not available for DSD!");
             return FALSE;
         }
 
@@ -252,7 +252,7 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
         config->flags &= (CONFIG_HIGH_FLAG | CONFIG_MD5_CHECKSUM | CONFIG_PAIR_UNDEF_CHANS);
         config->float_norm_exp = config->xmode = 0;
 #else
-        strcpy (wpc->error_message, "WavPack library not built with DSD file support!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "WavPack library not built with DSD file support!");
         return FALSE;
 #endif
     }
@@ -284,7 +284,7 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
     if (!(flags & DSD_FLAG)) {
         if (config->float_norm_exp) {
             if (config->bytes_per_sample != 4 || config->bits_per_sample != 32) {
-                strcpy (wpc->error_message, "incorrect bits/bytes configuration for float data!");
+                snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "incorrect bits/bytes configuration for float data!");
                 return FALSE;
             }
 
@@ -294,12 +294,12 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
         }
         else {
             if (config->bytes_per_sample < 1 || config->bytes_per_sample > 4) {
-                strcpy (wpc->error_message, "invalid bytes per sample!");
+                snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "invalid bytes per sample!");
                 return FALSE;
             }
 
             if (config->bits_per_sample < 1 || config->bits_per_sample > config->bytes_per_sample * 8) {
-                strcpy (wpc->error_message, "invalid bits per sample!");
+                snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "invalid bits per sample!");
                 return FALSE;
             }
 
@@ -363,7 +363,7 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
         int lastchan = 0, mask_copy = chan_mask;
 
         if ((int) strlen ((char *) chan_ids) > num_chans) {          // can't be more than num channels!
-            strcpy (wpc->error_message, "chan_ids longer than num channels!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "chan_ids longer than num channels!");
             return FALSE;
         }
 
@@ -475,7 +475,7 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
     wpc->num_streams = stream_index;
 
     if (num_chans) {
-        strcpy (wpc->error_message, "too many channels!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "too many channels!");
         return FALSE;
     }
 
@@ -484,7 +484,7 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
 #else
     if (config->flags & CONFIG_EXTRA_MODE) {
         if (config->xmode < 0 || config->xmode > 6) {
-            strcpy (wpc->error_message, "invalid extra mode!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "invalid extra mode!");
             return FALSE;
         }
 
@@ -917,7 +917,7 @@ static int create_riff_header (WavpackContext *wpc, int64_t total_samples, void 
     wpc->riff_header_created = TRUE;
 
     if (format == 3 && wpc->config.float_norm_exp != 127) {
-        strcpy (wpc->error_message, "can't create valid RIFF wav header for non-normalized floating data!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't create valid RIFF wav header for non-normalized floating data!");
         return FALSE;
     }
 
@@ -1060,7 +1060,7 @@ static int write_stream_block (WavpackStream *wps, int result)
         if (result)
             wpc->filelen += bcount;
         else
-            strcpy (wpc->error_message, "can't write WavPack data, disk probably full!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't write WavPack data, disk probably full!");
     }
 
     free (wps->blockbuff);
@@ -1075,7 +1075,7 @@ static int write_stream_block (WavpackStream *wps, int result)
             if (result)
                 wpc->file2len += bcount;
             else
-                strcpy (wpc->error_message, "can't write WavPack data, disk probably full!");
+                snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't write WavPack data, disk probably full!");
         }
 
         free (wps->block2buff);
@@ -1223,7 +1223,7 @@ static int pack_streams (WavpackContext *wpc, uint32_t block_samples, int last_b
                 block_samples = wps->wphdr.block_samples;
 
             if (!result) {
-                strcpy (wpc->error_message, "output buffer overflowed!");
+                snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "output buffer overflowed!");
                 break;
             }
 
@@ -1541,7 +1541,7 @@ static int write_metadata_block (WavpackContext *wpc)
 
         if (!wpc->blockout (wpc->wv_out, block_buff, block_size)) {
             free (block_buff);
-            strcpy (wpc->error_message, "can't write WavPack data, disk probably full!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't write WavPack data, disk probably full!");
             return FALSE;
         }
 
@@ -1737,7 +1737,7 @@ static int handle_completed_blocks (WavpackContext *wpc, int wait_all_blocks, in
             WavpackStream *parent = wpc->streams [wps->stream_index];
 
             if (!wps->result)
-                strcpy (wpc->error_message, "output buffer overflowed!");
+                snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "output buffer overflowed!");
 
             wps->result = write_stream_block (wps, wps->result);
 

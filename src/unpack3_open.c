@@ -46,7 +46,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
 
     if (wpc->reader->read_bytes (wpc->wv_in, &RiffChunkHeader, sizeof (RiffChunkHeader)) !=
         sizeof (RiffChunkHeader)) {
-            if (error) strcpy (error, "not a valid WavPack file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
             return WavpackCloseFile (wpc);
     }
 
@@ -66,7 +66,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
 
             if (wpc->reader->read_bytes (wpc->wv_in, &ChunkHeader, sizeof (ChunkHeader)) !=
                 sizeof (ChunkHeader)) {
-                    if (error) strcpy (error, "not a valid WavPack file!");
+                    if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
                     return WavpackCloseFile (wpc);
             }
             else {
@@ -82,7 +82,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
 
                     if (ChunkHeader.ckSize < sizeof (wavhdr) ||
                         wpc->reader->read_bytes (wpc->wv_in, &wavhdr, sizeof (wavhdr)) != sizeof (wavhdr)) {
-                            if (error) strcpy (error, "not a valid WavPack file!");
+                            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
                             return WavpackCloseFile (wpc);
                     }
                     else if (wpc->open_flags & OPEN_WRAPPER) {
@@ -97,7 +97,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
                         uint32_t bytes_to_skip = (ChunkHeader.ckSize + 1 - sizeof (wavhdr)) & ~1L;
 
                         if (bytes_to_skip > 1024 * 1024) {
-                            if (error) strcpy (error, "not a valid WavPack file!");
+                            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
                             return WavpackCloseFile (wpc);
                         }
 
@@ -119,7 +119,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
                     uint32_t bytes_to_skip = (ChunkHeader.ckSize + 1) & ~1L;
 
                     if (bytes_to_skip > 1024 * 1024) {
-                        if (error) strcpy (error, "not a valid WavPack file!");
+                        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
                         return WavpackCloseFile (wpc);
                     }
 
@@ -138,7 +138,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
         }
     }
     else {
-        if (error) strcpy (error, "not a valid WavPack file!");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
         return WavpackCloseFile (wpc);
     }
 
@@ -147,7 +147,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
         !wavhdr.SampleRate || wavhdr.BitsPerSample < 9 || wavhdr.BitsPerSample > 24 ||
         wavhdr.BlockAlign / wavhdr.NumChannels > 3 || wavhdr.BlockAlign % wavhdr.NumChannels ||
         wavhdr.BlockAlign / wavhdr.NumChannels < (wavhdr.BitsPerSample + 7) / 8) {
-            if (error) strcpy (error, "not a valid WavPack file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
             return WavpackCloseFile (wpc);
     }
 
@@ -155,17 +155,17 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
         ((wavhdr.BitsPerSample > 16) ? 3 : 2);
 
     if (wpc->reader->read_bytes (wpc->wv_in, &wphdr, 10) != 10) {
-        if (error) strcpy (error, "not a valid WavPack file!");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
         return WavpackCloseFile (wpc);
     }
 
     if (*(char *) &wphdr.version == 2 && (wpc->reader->read_bytes (wpc->wv_in, ((char *) &wphdr) + 10, 2) != 2)) {
-        if (error) strcpy (error, "not a valid WavPack file!");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
         return WavpackCloseFile (wpc);
     }
     else if (*(char *) &wphdr.version == 3 && (wpc->reader->read_bytes (wpc->wv_in, ((char *) &wphdr) + 10,
         sizeof (wphdr) - 10) != sizeof (wphdr) - 10)) {
-            if (error) strcpy (error, "not a valid WavPack file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
             return WavpackCloseFile (wpc);
     }
 
@@ -175,7 +175,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
 
     if (strncmp (wphdr.ckID, "wvpk", 4) || wphdr.version < 1 || wphdr.version > 3 ||
         (wphdr.version > 1 && wphdr.bits < 0)) {
-            if (error) strcpy (error, "not a valid WavPack file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
             return WavpackCloseFile (wpc);
     }
 
@@ -190,7 +190,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
         // results in an undefined shift; reject it here like the other header fields
 
         if (wphdr.shift < 0 || wphdr.shift > 31) {
-            if (error) strcpy (error, "not a valid WavPack file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
             return WavpackCloseFile (wpc);
         }
 
@@ -201,7 +201,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
                 (((wphdr.flags & NEW_HIGH_FLAG) &&
                 (wphdr.flags & (FAST_FLAG | HIGH_FLAG))) ||
                 (wphdr.flags & CROSS_DECORR)))) {
-                    if (error) strcpy (error, "not a valid WavPack file!");
+                    if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
                     return WavpackCloseFile (wpc);
             }
 
@@ -228,7 +228,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
 
     if (wphdr.version < 3) {
         if (wavhdr.BitsPerSample > 16) {
-            if (error) strcpy (error, "not a valid WavPack file!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
             return WavpackCloseFile (wpc);
         }
 
@@ -247,7 +247,7 @@ WavpackContext *open_file3 (WavpackContext *wpc, char *error)
     // the mismatch here rather than overrun the caller's buffer
 
     if (((wphdr.flags & MONO_FLAG) ? 1 : 2) != wavhdr.NumChannels) {
-        if (error) strcpy (error, "not a valid WavPack file!");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "not a valid WavPack file!");
         return WavpackCloseFile (wpc);
     }
 

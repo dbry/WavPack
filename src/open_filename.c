@@ -282,17 +282,21 @@ WavpackContext *WavpackOpenFileInput (const char *infilename, char *error, int f
 #endif
     }
     else if ((wv_id = fopen_func (infilename, file_mode)) == NULL) {
-        if (error) strcpy (error, (flags & OPEN_EDIT_TAGS) ? "can't open file for editing" : "can't open file");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", (flags & OPEN_EDIT_TAGS) ? "can't open file for editing" : "can't open file");
         return NULL;
     }
 
     if (*infilename != '-' && (flags & OPEN_WVC)) {
         char *in2filename = malloc (strlen (infilename) + 10);
 
-        strcpy (in2filename, infilename);
-        strcat (in2filename, "c");
-        wvc_id = fopen_func (in2filename, "rb");
-        free (in2filename);
+        if (in2filename) {
+            memcpy (in2filename, infilename, strlen (infilename));
+            memcpy (in2filename + strlen (infilename), "c", 2);
+            wvc_id = fopen_func (in2filename, "rb");
+            free (in2filename);
+        }
+        else
+            wvc_id = NULL;
     }
     else
         wvc_id = NULL;

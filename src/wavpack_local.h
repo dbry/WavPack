@@ -341,7 +341,7 @@ struct WavpackContext {
 #endif
 
     void (*close_callback)(void *wpc);
-    char error_message [80];
+    char error_message [WAVPACK_ERROR_MESSAGE_SIZE];
 };
 
 //////////////////////// function prototypes and macros //////////////////////

@@ -930,21 +930,21 @@ void execute_stereo (WavpackStream *wps, int32_t *samples, int no_history, int d
         char string [256], substring [20];
         int i;
 
-        sprintf (string, "%s: terms =",
+        snprintf (string, sizeof (string), "%s: terms =",
             (wps->wphdr.flags & JOINT_STEREO) ? "JS" : "TS");
 
         for (i = 0; i < wps->num_terms; ++i) {
             if (wps->decorr_passes [i].term) {
                 if (i && wps->decorr_passes [i-1].delta == wps->decorr_passes [i].delta)
-                    sprintf (substring, " %d", wps->decorr_passes [i].term);
+                    snprintf (substring, sizeof (substring), " %d", wps->decorr_passes [i].term);
                 else
-                    sprintf (substring, " %d->%d", wps->decorr_passes [i].term,
+                    snprintf (substring, sizeof (substring), " %d->%d", wps->decorr_passes [i].term,
                         wps->decorr_passes [i].delta);
             }
             else
-                sprintf (substring, " *");
+                snprintf (substring, sizeof (substring), " *");
 
-            strcat (string, substring);
+            snprintf (string + strlen (string), sizeof (string) - strlen (string), "%s", substring);
         }
 
         error_line (string);

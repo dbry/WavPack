@@ -138,7 +138,7 @@ WavpackContext *WavpackOpenRawDecoder (
     WavpackRawContext *raw_wv = NULL, *raw_wvc = NULL;
 
     if (!main_data || main_size < 4 || corr_size < 0 || (corr_size && !corr_data)) {
-        if (error) strcpy (error, "invalid raw buffer(s) provided!");
+        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "invalid raw buffer(s) provided!");
         return NULL;
     }
 
@@ -189,7 +189,7 @@ WavpackContext *WavpackOpenRawDecoder (
 
             if (multiple_blocks) {
                 if (main_bytes < 4) {
-                    if (error) strcpy (error, "main block overran available data!");
+                    if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "main block overran available data!");
                     raw_close_stream (raw_wv);
                     raw_close_stream (raw_wvc);
                     return NULL;
@@ -205,7 +205,7 @@ WavpackContext *WavpackOpenRawDecoder (
                 block_size = main_bytes;
 
             if (block_size > main_bytes) {
-                if (error) strcpy (error, "main block overran available data!");
+                if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "main block overran available data!");
                 raw_close_stream (raw_wv);
                 raw_close_stream (raw_wvc);
                 return NULL;
@@ -243,7 +243,7 @@ WavpackContext *WavpackOpenRawDecoder (
 
                 if (multiple_blocks) {
                     if (corr_bytes < 4) {
-                        if (error) strcpy (error, "correction block overran available data!");
+                        if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "correction block overran available data!");
                         raw_close_stream (raw_wv);
                         raw_close_stream (raw_wvc);
                         return NULL;
@@ -259,7 +259,7 @@ WavpackContext *WavpackOpenRawDecoder (
                     block_size = corr_bytes;
 
                 if (block_size > corr_bytes) {
-                    if (error) strcpy (error, "correction block overran available data!");
+                    if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "correction block overran available data!");
                     raw_close_stream (raw_wv);
                     raw_close_stream (raw_wvc);
                     return NULL;
@@ -291,7 +291,7 @@ WavpackContext *WavpackOpenRawDecoder (
         }
 
         if (main_bytes || (corr_data && corr_bytes)) {
-            if (error) strcpy (error, "leftover multiblock data!");
+            if (error) snprintf (error, WAVPACK_ERROR_MESSAGE_SIZE, "%s", "leftover multiblock data!");
             raw_close_stream (raw_wv);
             raw_close_stream (raw_wvc);
             return NULL;

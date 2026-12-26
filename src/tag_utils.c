@@ -323,7 +323,7 @@ static int get_id3_tag_item (M_Tag *m_tag, const char *item, char *value, int si
     else if (!stricmp (item, "comment"))
         tagcpy (lvalue, m_tag->id3_tag.comment, sizeof (m_tag->id3_tag.comment));
     else if (!stricmp (item, "track") && m_tag->id3_tag.comment [29] && !m_tag->id3_tag.comment [28])
-        sprintf (lvalue, "%d", m_tag->id3_tag.comment [29]);
+        snprintf (lvalue, sizeof (lvalue), "%d", m_tag->id3_tag.comment [29]);
     else
         return 0;
 
@@ -333,11 +333,11 @@ static int get_id3_tag_item (M_Tag *m_tag, const char *item, char *value, int si
         return len;
 
     if (len < size) {
-        strcpy (value, lvalue);
+        memcpy (value, lvalue, len + 1);
         return len;
     }
     else if (size >= 4) {
-        strncpy (value, lvalue, size - 1);
+        memcpy (value, lvalue, size - 1);
         value [size - 4] = value [size - 3] = value [size - 2] = '.';
         value [size - 1] = 0;
         return size - 1;
@@ -396,17 +396,17 @@ static int get_id3_tag_item_indexed (M_Tag *m_tag, int index, char *item, int si
     lvalue [0] = 0;
 
     if (tagdata (m_tag->id3_tag.title, sizeof (m_tag->id3_tag.title)) && !index--)
-        strcpy (lvalue, "Title");
+        memcpy (lvalue, "Title", sizeof ("Title"));
     else if (tagdata (m_tag->id3_tag.artist, sizeof (m_tag->id3_tag.artist)) && !index--)
-        strcpy (lvalue, "Artist");
+        memcpy (lvalue, "Artist", sizeof ("Artist"));
     else if (tagdata (m_tag->id3_tag.album, sizeof (m_tag->id3_tag.album)) && !index--)
-        strcpy (lvalue, "Album");
+        memcpy (lvalue, "Album", sizeof ("Album"));
     else if (tagdata (m_tag->id3_tag.year, sizeof (m_tag->id3_tag.year)) && !index--)
-        strcpy (lvalue, "Year");
+        memcpy (lvalue, "Year", sizeof ("Year"));
     else if (tagdata (m_tag->id3_tag.comment, sizeof (m_tag->id3_tag.comment)) && !index--)
-        strcpy (lvalue, "Comment");
+        memcpy (lvalue, "Comment", sizeof ("Comment"));
     else if (m_tag->id3_tag.comment [29] && !m_tag->id3_tag.comment [28] && !index--)
-        strcpy (lvalue, "Track");
+        memcpy (lvalue, "Track", sizeof ("Track"));
     else
         return 0;
 
@@ -416,11 +416,11 @@ static int get_id3_tag_item_indexed (M_Tag *m_tag, int index, char *item, int si
         return len;
 
     if (len < size) {
-        strcpy (item, lvalue);
+        memcpy (item, lvalue, len + 1);
         return len;
     }
     else if (size >= 4) {
-        strncpy (item, lvalue, size - 1);
+        memcpy (item, lvalue, size - 1);
         item [size - 4] = item [size - 3] = item [size - 2] = '.';
         item [size - 1] = 0;
         return size - 1;
@@ -435,7 +435,7 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
     int isize = (int) strlen (item);
 
     if (vsize < 0 || vsize > APE_TAG_MAX_LENGTH) {
-        strcpy (wpc->error_message, "failure appending invalid tag item!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "failure appending invalid tag item!");
         return FALSE;
     }
 
@@ -452,12 +452,12 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
         unsigned char *p;
 
         if (m_tag->ape_tag_data && !verify_ape_tag_integrity (m_tag)) {
-            strcpy (wpc->error_message, "failure appending item to invalid APEv2 tag!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "failure appending item to invalid APEv2 tag!");
             return FALSE;
         }
 
         if (m_tag->ape_tag_hdr.length + new_item_len > APE_TAG_MAX_LENGTH) {
-            strcpy (wpc->error_message, "APEv2 tag exceeds maximum allowed length!");
+            snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "APEv2 tag exceeds maximum allowed length!");
             return FALSE;
         }
 
@@ -476,7 +476,7 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
         *p++ = (unsigned char) (flags >> 16);
         *p++ = (unsigned char) (flags >> 24);
 
-        strcpy ((char *) p, item);
+        memcpy (p, item, isize + 1);
         p += isize + 1;
         memcpy (p, value, vsize);
 
@@ -516,7 +516,7 @@ static int write_tag_blockout (WavpackContext *wpc)
     }
 
     if (!result)
-        strcpy (wpc->error_message, "can't write WavPack data, disk probably full!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't write WavPack data, disk probably full!");
 
     return result;
 }
@@ -532,17 +532,17 @@ static int write_tag_reader (WavpackContext *wpc)
     // before we write an edited (or new) tag into an existing file, make sure it's safe and possible
 
     if (m_tag->tag_begins_file) {
-        strcpy (wpc->error_message, "can't edit tags located at the beginning of files!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't edit tags located at the beginning of files!");
         return FALSE;
     }
 
     if (!wpc->reader->can_seek (wpc->wv_in)) {
-        strcpy (wpc->error_message, "can't edit tags on pipes or unseekable files!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't edit tags on pipes or unseekable files!");
         return FALSE;
     }
 
     if (!(wpc->open_flags & OPEN_EDIT_TAGS)) {
-        strcpy (wpc->error_message, "can't edit tags without OPEN_EDIT_TAGS flag!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't edit tags without OPEN_EDIT_TAGS flag!");
         return FALSE;
     }
 
@@ -590,7 +590,7 @@ static int write_tag_reader (WavpackContext *wpc)
         result = !wpc->reader->truncate_here (wpc->wv_in);
 
     if (!result)
-        strcpy (wpc->error_message, "can't write WavPack data, disk probably full!");
+        snprintf (wpc->error_message, sizeof (wpc->error_message), "%s", "can't write WavPack data, disk probably full!");
 
     return result;
 }
