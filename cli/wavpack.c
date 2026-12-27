@@ -3635,7 +3635,8 @@ static int repack_audio (WavpackContext *outfile, WavpackContext *infile, unsign
     if (worker_threads && num_channels <= 2)
         input_samples = (worker_threads + 1) * DSD_BLOCKSIZE * 12;
     else
-        while (input_samples * num_channels > 8388608 / sizeof (int32_t))
+        while (input_samples * num_channels > 8388608 / sizeof (int32_t) &&
+               (!(qmode & QMODE_DSD_IN_BLOCKS) || input_samples > DSD_BLOCKSIZE))
             input_samples >>= 1;
 
     if (md5_digest_source) {
