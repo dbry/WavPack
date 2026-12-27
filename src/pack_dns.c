@@ -121,8 +121,10 @@ void dynamic_noise_shaping (WavpackStream *wps, const int32_t *buffer, int short
         if (wps->wpc->wvc_flag) {
             wps->dc.shaping_acc [0] = wps->dc.shaping_acc [1] = (int32_t) floor (initial_y * 65536.0 + 0.5);
 
-            wps->dc.shaping_delta [0] = wps->dc.shaping_delta [1] =
-                (int32_t) floor ((final_y - initial_y) / (sample_count - 1) * 65536.0 + 0.5);
+            // a single-sample block has no slope (and would divide 0 by 0 here)
+
+            wps->dc.shaping_delta [0] = wps->dc.shaping_delta [1] = sample_count > 1 ?
+                (int32_t) floor ((final_y - initial_y) / (sample_count - 1) * 65536.0 + 0.5) : 0;
 
             wps->dc.shaping_acc [0] -= wps->dc.shaping_delta [0];
             wps->dc.shaping_acc [1] -= wps->dc.shaping_delta [1];
