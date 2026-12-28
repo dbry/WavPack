@@ -176,4 +176,10 @@ void free_tag (M_Tag *m_tag)
         free (m_tag->ape_tag_data);
         m_tag->ape_tag_data = NULL;
     }
+
+    if (m_tag->ape_item_index) {
+        free (m_tag->ape_item_index);
+        m_tag->ape_item_index = NULL;
+        m_tag->ape_text_items = m_tag->ape_binary_items = 0;
+    }
 }

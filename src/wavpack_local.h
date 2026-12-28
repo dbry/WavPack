@@ -118,6 +118,8 @@ typedef struct {
     ID3_Tag id3_tag;
     APE_Tag_Hdr ape_tag_hdr;
     unsigned char *ape_tag_data;
+    int32_t *ape_item_index;    // lazily built index into ape_tag_data (see tag_utils.c)
+    int ape_text_items, ape_binary_items;
 } M_Tag;
 
 // or-values for "flags"

@@ -36,6 +36,162 @@ static int write_tag_reader (WavpackContext *wpc);
 static void tagcpy (char *dest, char *src, int tag_size);
 static int tagdata (char *src, int tag_size);
 
+// APEv2 tag items are stored as a packed sequence with no directory, so
+// looking an item up by name or by index used to rescan the tag from the
+// beginning every time. Enumerating (or even just counting, which is
+// implemented via indexed lookups) the items of a tag therefore took
+// quadratic time in the number of items: a 680 KB file holding 40,000
+// minimal items needed about 30 seconds of CPU to enumerate, and the
+// 16 MB tag size limit allows roughly 1.4 million minimal items.
+//
+// To avoid that, an index into ape_tag_data is built lazily on the first
+// lookup and discarded whenever the tag is modified. It holds, in a
+// single allocation, the offsets of the text items, the offsets of the
+// binary items, and copies of both lists sorted by item name (for
+// binary search), using 12 bytes per item at most. Only the items that
+// the old linear scans could reach are indexed: scanning stops at the
+// first malformed item, and items with an empty name, an empty value or
+// a type other than text/binary are skipped, exactly as before.
+
+static void invalidate_ape_item_index (M_Tag *m_tag)
+{
+    free (m_tag->ape_item_index);
+    m_tag->ape_item_index = NULL;
+    m_tag->ape_text_items = m_tag->ape_binary_items = 0;
+}
+
+static int ape_item_name_cmp (M_Tag *m_tag, int32_t offset_a, int32_t offset_b)
+{
+    int result = stricmp ((char *) m_tag->ape_tag_data + offset_a + 8,
+                          (char *) m_tag->ape_tag_data + offset_b + 8);
+
+    // keep the original order among duplicate names so that a name
+    // lookup still returns the first matching item, as the scan did
+    return result ? result : (offset_a < offset_b ? -1 : offset_a > offset_b);
+}
+
+// iterative merge sort of item offsets by name; tmp must hold count entries
+
+static void sort_ape_item_offsets (M_Tag *m_tag, int32_t *offsets, int count, int32_t *tmp)
+{
+    int width, lo;
+
+    for (width = 1; width < count; width *= 2) {
+        for (lo = 0; lo < count; lo += 2 * width) {
+            int mid = lo + width < count ? lo + width : count;
+            int hi = lo + 2 * width < count ? lo + 2 * width : count;
+            int i = lo, j = mid, k = lo;
+
+            while (i < mid && j < hi)
+                tmp [k++] = ape_item_name_cmp (m_tag, offsets [i], offsets [j]) <= 0 ?
+                    offsets [i++] : offsets [j++];
+
+            while (i < mid)
+                tmp [k++] = offsets [i++];
+
+            while (j < hi)
+                tmp [k++] = offsets [j++];
+        }
+
+        memcpy (offsets, tmp, count * sizeof (int32_t));
+    }
+}
+
+// Walk the packed items once, calling visit() for each visible item if
+// it is not NULL, and return the number of visible items of each type
+// through the count pointers. Stops at the first malformed item.
+
+static void scan_ape_items (M_Tag *m_tag, int32_t *text_offsets, int32_t *binary_offsets)
+{
+    unsigned char *p = m_tag->ape_tag_data;
+    unsigned char *q = p + m_tag->ape_tag_hdr.length - sizeof (APE_Tag_Hdr);
+    int i, text_items = 0, binary_items = 0;
+
+    for (i = 0; i < m_tag->ape_tag_hdr.item_count && q - p > 8; ++i) {
+        unsigned char *item_start = p;
+        int vsize, flags, isize, type;
+
+        vsize = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
+        flags = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
+        for (isize = 0; p + isize < q && p[isize]; ++isize);
+
+        if (vsize < 0 || vsize > m_tag->ape_tag_hdr.length || p + isize + vsize + 1 > q)
+            break;
+
+        type = (flags & 6) >> 1;
+
+        if (isize && vsize && type == APE_TAG_TYPE_TEXT) {
+            if (text_offsets)
+                text_offsets [text_items] = (int32_t)(item_start - m_tag->ape_tag_data);
+            text_items++;
+        }
+        else if (isize && vsize && type == APE_TAG_TYPE_BINARY) {
+            if (binary_offsets)
+                binary_offsets [binary_items] = (int32_t)(item_start - m_tag->ape_tag_data);
+            binary_items++;
+        }
+
+        p += isize + vsize + 1;
+    }
+
+    m_tag->ape_text_items = text_items;
+    m_tag->ape_binary_items = binary_items;
+}
+
+static int build_ape_item_index (M_Tag *m_tag)
+{
+    int32_t *index, *tmp;
+    int total, sorted_size;
+
+    if (m_tag->ape_item_index)
+        return TRUE;
+
+    if (!m_tag->ape_tag_data || m_tag->ape_tag_hdr.length <= (int) sizeof (APE_Tag_Hdr)) {
+        m_tag->ape_text_items = m_tag->ape_binary_items = 0;
+        return (m_tag->ape_item_index = (int32_t *) malloc (sizeof (int32_t))) != NULL;
+    }
+
+    scan_ape_items (m_tag, NULL, NULL);
+    total = m_tag->ape_text_items + m_tag->ape_binary_items;
+    sorted_size = m_tag->ape_text_items > m_tag->ape_binary_items ?
+        m_tag->ape_text_items : m_tag->ape_binary_items;
+
+    // text offsets, binary offsets, both sorted by name, plus sort space
+    index = (int32_t *) malloc ((2 * total + sorted_size + 1) * sizeof (int32_t));
+
+    if (!index) {
+        m_tag->ape_text_items = m_tag->ape_binary_items = 0;
+        return FALSE;
+    }
+
+    scan_ape_items (m_tag, index, index + m_tag->ape_text_items);
+    memcpy (index + total, index, total * sizeof (int32_t));
+    tmp = index + 2 * total;
+    sort_ape_item_offsets (m_tag, index + total, m_tag->ape_text_items, tmp);
+    sort_ape_item_offsets (m_tag, index + total + m_tag->ape_text_items,
+        m_tag->ape_binary_items, tmp);
+    m_tag->ape_item_index = index;
+    return TRUE;
+}
+
+static int ape_item_count (M_Tag *m_tag, int type)
+{
+    return type == APE_TAG_TYPE_BINARY ? m_tag->ape_binary_items : m_tag->ape_text_items;
+}
+
+static int32_t *ape_item_offsets (M_Tag *m_tag, int type, int sorted)
+{
+    int32_t *offsets = m_tag->ape_item_index;
+
+    if (sorted)
+        offsets += m_tag->ape_text_items + m_tag->ape_binary_items;
+
+    if (type == APE_TAG_TYPE_BINARY)
+        offsets += m_tag->ape_text_items;
+
+    return offsets;
+}
+
 //////////////////// Global functions part of external API /////////////////////////
 
 // Count and return the total number of tag items in the specified file.
@@ -43,6 +199,9 @@ static int tagdata (char *src, int tag_size);
 int WavpackGetNumTagItems (WavpackContext *wpc)
 {
     int i = 0;
+
+    if (wpc->m_tag.ape_tag_hdr.ID [0] == 'A')
+        return build_ape_item_index (&wpc->m_tag) ? wpc->m_tag.ape_text_items : 0;
 
     while (WavpackGetTagItemIndexed (wpc, i, NULL, 0))
         ++i;
@@ -56,6 +215,9 @@ int WavpackGetNumTagItems (WavpackContext *wpc)
 int WavpackGetNumBinaryTagItems (WavpackContext *wpc)
 {
     int i = 0;
+
+    if (wpc->m_tag.ape_tag_hdr.ID [0] == 'A')
+        return build_ape_item_index (&wpc->m_tag) ? wpc->m_tag.ape_binary_items : 0;
 
     while (WavpackGetBinaryTagItemIndexed (wpc, i, NULL, 0))
         ++i;
@@ -208,6 +370,7 @@ int WavpackDeleteTagItem (WavpackContext *wpc, const char *item)
 
                 m_tag->ape_tag_hdr.length = (int32_t)(d - m_tag->ape_tag_data) + sizeof (APE_Tag_Hdr);
                 m_tag->ape_tag_hdr.item_count--;
+                invalidate_ape_item_index (m_tag);
                 return 1;
             }
             else
@@ -257,49 +420,56 @@ static int verify_ape_tag_integrity (M_Tag *m_tag)
 
 static int get_ape_tag_item (M_Tag *m_tag, const char *item, char *value, int size, int type)
 {
-    unsigned char *p = m_tag->ape_tag_data;
-    unsigned char *q = p + m_tag->ape_tag_hdr.length - sizeof (APE_Tag_Hdr);
-    int i;
+    int32_t *sorted;
+    int lo, hi;
 
-    for (i = 0; i < m_tag->ape_tag_hdr.item_count && q - p > 8; ++i) {
-        int vsize, flags, isize;
+    if (!build_ape_item_index (m_tag))
+        return 0;
 
-        vsize = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
-        flags = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
-        for (isize = 0; p + isize < q && p[isize]; ++isize);
+    // binary search the name-sorted offsets for the first matching item
+    sorted = ape_item_offsets (m_tag, type, TRUE);
+    lo = 0;
+    hi = ape_item_count (m_tag, type);
 
-        if (vsize < 0 || vsize > m_tag->ape_tag_hdr.length || p + isize + vsize + 1 > q)
-            break;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
 
-        if (isize && vsize && !stricmp (item, (char *) p) && ((flags & 6) >> 1) == type) {
+        if (stricmp (item, (char *) m_tag->ape_tag_data + sorted [mid] + 8) > 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
 
-            if (!value || !size)
+    if (lo < ape_item_count (m_tag, type) &&
+        !stricmp (item, (char *) m_tag->ape_tag_data + sorted [lo] + 8)) {
+        unsigned char *p = m_tag->ape_tag_data + sorted [lo];
+        int vsize = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24);
+        int isize = (int) strlen ((char *) p + 8);
+
+        if (!value || !size)
+            return vsize;
+
+        if (type == APE_TAG_TYPE_BINARY) {
+            if (vsize <= size) {
+                memcpy (value, p + 8 + isize + 1, vsize);
                 return vsize;
-
-            if (type == APE_TAG_TYPE_BINARY) {
-                if (vsize <= size) {
-                    memcpy (value, p + isize + 1, vsize);
-                    return vsize;
-                }
-                else
-                    return 0;
-            }
-            else if (vsize < size) {
-                memcpy (value, p + isize + 1, vsize);
-                value [vsize] = 0;
-                return vsize;
-            }
-            else if (size >= 4) {
-                memcpy (value, p + isize + 1, size - 1);
-                value [size - 4] = value [size - 3] = value [size - 2] = '.';
-                value [size - 1] = 0;
-                return size - 1;
             }
             else
                 return 0;
         }
+        else if (vsize < size) {
+            memcpy (value, p + 8 + isize + 1, vsize);
+            value [vsize] = 0;
+            return vsize;
+        }
+        else if (size >= 4) {
+            memcpy (value, p + 8 + isize + 1, size - 1);
+            value [size - 4] = value [size - 3] = value [size - 2] = '.';
+            value [size - 1] = 0;
+            return size - 1;
+        }
         else
-            p += isize + vsize + 1;
+            return 0;
     }
 
     return 0;
@@ -348,44 +518,31 @@ static int get_id3_tag_item (M_Tag *m_tag, const char *item, char *value, int si
 
 static int get_ape_tag_item_indexed (M_Tag *m_tag, int index, char *item, int size, int type)
 {
-    unsigned char *p = m_tag->ape_tag_data;
-    unsigned char *q = p + m_tag->ape_tag_hdr.length - sizeof (APE_Tag_Hdr);
-    int i;
+    unsigned char *p;
+    int isize;
 
-    for (i = 0; i < m_tag->ape_tag_hdr.item_count && index >= 0 && q - p > 8; ++i) {
-        int vsize, flags, isize;
+    if (index < 0 || !build_ape_item_index (m_tag) || index >= ape_item_count (m_tag, type))
+        return 0;
 
-        vsize = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
-        flags = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
-        for (isize = 0; p + isize < q && p[isize]; ++isize);
+    p = m_tag->ape_tag_data + ape_item_offsets (m_tag, type, FALSE) [index] + 8;
+    isize = (int) strlen ((char *) p);
 
-        if (vsize < 0 || vsize > m_tag->ape_tag_hdr.length || p + isize + vsize + 1 > q)
-            break;
+    if (!item || !size)
+        return isize;
 
-        if (isize && vsize && ((flags & 6) >> 1) == type && !index--) {
-
-            if (!item || !size)
-                return isize;
-
-            if (isize < size) {
-                memcpy (item, p, isize);
-                item [isize] = 0;
-                return isize;
-            }
-            else if (size >= 4) {
-                memcpy (item, p, size - 1);
-                item [size - 4] = item [size - 3] = item [size - 2] = '.';
-                item [size - 1] = 0;
-                return size - 1;
-            }
-            else
-                return 0;
-        }
-        else
-            p += isize + vsize + 1;
+    if (isize < size) {
+        memcpy (item, p, isize);
+        item [isize] = 0;
+        return isize;
     }
-
-    return 0;
+    else if (size >= 4) {
+        memcpy (item, p, size - 1);
+        item [size - 4] = item [size - 3] = item [size - 2] = '.';
+        item [size - 1] = 0;
+        return size - 1;
+    }
+    else
+        return 0;
 }
 
 static int get_id3_tag_item_indexed (M_Tag *m_tag, int index, char *item, int size)
@@ -479,6 +636,7 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
         strcpy ((char *) p, item);
         p += isize + 1;
         memcpy (p, value, vsize);
+        invalidate_ape_item_index (m_tag);
 
         return TRUE;
     }
