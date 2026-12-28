@@ -11,7 +11,8 @@
 // This module lets the command-line programs give up, on Linux, everything
 // they don't need before they parse a file, so that a bug in the parsing or
 // decoding code can't be used to get at the rest of the system. Files are
-// restricted with Landlock (Linux 5.13+) and sockets with a seccomp filter.
+// restricted with Landlock (Linux 5.13+), and sockets and running other
+// programs with a seccomp filter.
 // It's a second line of defense, so anything that the kernel does not support
 // (or does not allow, like in some containers) is silently skipped. It's only
 // included when enabled with --enable-sandbox or WAVPACK_ENABLE_SANDBOX.
@@ -37,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #ifdef ENABLE_THREADS
@@ -156,6 +158,10 @@ static void allow_path (const char *path, uint64_t access)
     if (!fstat (fd, &statbuf)) {
         if (!S_ISDIR (statbuf.st_mode))
             access &= LL_FILE_ACCESS;
+        else if (!(access & (LL_FS_MAKE_REG | LL_FS_REMOVE_FILE))) {
+            close (fd);     // a file was replaced with a directory since the caller checked
+            return;
+        }
 
         rule.allowed_access = access & handled_access_fs;
         rule.parent_fd = fd;
@@ -196,12 +202,20 @@ static void allow_directory_of (const char *filename, uint64_t access)
     }
 }
 
-void sandbox_allow_input (const char *filename)
+// Returns FALSE if this is not a file that we can read. Nothing will be written
+// for it then, so the caller should not allow access to a directory for its
+// output (for "dir/sub" that would be everything in "dir").
+
+int sandbox_allow_input (const char *filename)
 {
     struct stat statbuf;
 
-    if (!stat (filename, &statbuf) && !S_ISDIR (statbuf.st_mode))
-        allow_path (filename, LL_FS_READ_FILE);
+    if (stat (filename, &statbuf) || S_ISDIR (statbuf.st_mode) ||
+        faccessat (AT_FDCWD, filename, R_OK, AT_EACCESS))
+        return 0;
+
+    allow_path (filename, LL_FS_READ_FILE);
+    return 1;
 }
 
 void sandbox_allow_delete (const char *filename)
@@ -250,14 +264,14 @@ void sandbox_allow_output (const char *filename)
 {
     struct stat statbuf;
 
-    if (!stat (filename, &statbuf) && !S_ISDIR (statbuf.st_mode)) {
+    if (stat (filename, &statbuf))
+        allow_link_target (filename);
+    else if (!S_ISDIR (statbuf.st_mode)) {
         allow_path (filename, LL_FILE_ACCESS);
 
         if (!lstat (filename, &statbuf) && !S_ISREG (statbuf.st_mode) && !S_ISLNK (statbuf.st_mode))
             return;
     }
-    else
-        allow_link_target (filename);
 
     allow_directory_of (filename, LL_OUTPUT_ACCESS);
 }
@@ -344,6 +358,10 @@ void sandbox_allow_output_base (const char *filename)
 // version), and local sockets would be a way to have some other process do
 // things for us, so make sure that no sockets can be created. Because io_uring
 // can create sockets without the system call, that's not available either.
+//
+// Other things that Landlock doesn't cover are running a program from an anonymous
+// file (memfd), truncate() before version 3, and typing a command into the terminal
+// with an ioctl. This is only included for the most common architectures.
 
 #if defined(NO_SECCOMP)
 // only Landlock is used
@@ -353,17 +371,24 @@ void sandbox_allow_output_base (const char *filename)
 #define SECCOMP_ARCH AUDIT_ARCH_AARCH64
 #endif
 
-static void block_sockets (void)
+static void block_syscalls (void)
 {
 #ifdef SECCOMP_ARCH
     struct sock_filter filter [] = {
         BPF_STMT (BPF_LD | BPF_W | BPF_ABS, offsetof (struct seccomp_data, arch)),
-        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SECCOMP_ARCH, 0, 6),               // 32-bit system calls
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SECCOMP_ARCH, 0, 13),              // 32-bit system calls
         BPF_STMT (BPF_LD | BPF_W | BPF_ABS, offsetof (struct seccomp_data, nr)),
-        BPF_JUMP (BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 4, 0),                 // x32 system calls
-        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 3, 0),
-        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 2, 0),
-        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_setup, 1, 0),
+        BPF_JUMP (BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 11, 0),                // x32 system calls
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 10, 0),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 9, 0),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_setup, 8, 0),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 7, 0),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 6, 0),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_truncate, 5, 0),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 3),
+        BPF_STMT (BPF_LD | BPF_W | BPF_ABS, offsetof (struct seccomp_data, args [1])),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, TIOCSTI, 2, 0),
+        BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, TIOCLINUX, 1, 0),
         BPF_STMT (BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         BPF_STMT (BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES)
     };
@@ -412,7 +437,7 @@ void sandbox_enter (void)
         if (create_ruleset ())
             syscall (SYS_landlock_restrict_self, ruleset_fd, 0);
 
-        block_sockets ();
+        block_syscalls ();
     }
 
     if (ruleset_fd >= 0)

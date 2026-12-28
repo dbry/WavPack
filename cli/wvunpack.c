@@ -1039,7 +1039,8 @@ static void enter_sandbox (char **infilenames, int num_files, char *outfilename,
         char *infilename = infilenames [i], *name;
 
         if (*infilename != '-') {
-            sandbox_allow_input (infilename);
+            if (!sandbox_allow_input (infilename))
+                continue;
 
             if (!ignore_wvc) {
                 name = malloc (strlen (infilename) + 10);

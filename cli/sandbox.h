@@ -35,13 +35,13 @@
 #endif
 
 #ifdef HAVE_SANDBOX
-void sandbox_allow_input (const char *filename);        // read this file
+int sandbox_allow_input (const char *filename);         // read this file, returns FALSE if we can't
 void sandbox_allow_delete (const char *filename);       // delete files from the directory containing this one
 void sandbox_allow_output (const char *filename);       // write this file (or a temp file next to it)
 void sandbox_allow_output_base (const char *filename);  // same, but the filename extension is not known yet
 void sandbox_enter (void);
 #else
-#define sandbox_allow_input(filename) do { } while (0)
+#define sandbox_allow_input(filename) (1)
 #define sandbox_allow_delete(filename) do { } while (0)
 #define sandbox_allow_output(filename) do { } while (0)
 #define sandbox_allow_output_base(filename) do { } while (0)

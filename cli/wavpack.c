@@ -1577,7 +1577,8 @@ static void enter_sandbox (char **infilenames, int num_files, char *outfilename,
         char *infilename = infilenames [i], *name;
 
         if (*infilename != '-') {
-            sandbox_allow_input (infilename);
+            if (!sandbox_allow_input (infilename))
+                continue;
 
             // WavPack files can also be a source, and those might have a correction file
 
