@@ -88,6 +88,7 @@ option(WAVPACK_ENABLE_LIBICONV "Prefer iconv() from libiconv, if available, over
 option(WAVPACK_ENABLE_LEGACY "Decode legacy (< 4.0) WavPack files" OFF)
 option(WAVPACK_ENABLE_THREADS "Enable support for threading in libwavpack" ON)
 option(WAVPACK_ENABLE_DSD "Enable support for WavPack DSD files" ON)
+option(WAVPACK_ENABLE_SANDBOX "Limit file access of wavpack and wvunpack (Linux only)" OFF)
 option(WAVPACK_INSTALL_CMAKE_MODULE "Generate and install CMake package configuration module" ${WAVPACK_ROOTPROJECT})
 option(WAVPACK_INSTALL_DOCS "Install documentation" ${WAVPACK_ROOTPROJECT})
 option(WAVPACK_INSTALL_PKGCONFIG_MODULE "Generate and install wavpack.pc" ${WAVPACK_ROOTPROJECT})
@@ -414,6 +415,8 @@ if(WAVPACK_BUILD_PROGRAMS)
 		cli/dsdiff.c
 		cli/dsf.c
 		cli/utils.c
+		cli/sandbox.h
+		cli/sandbox.c
 		cli/md5.c
 		cli/import_id3.c
 		$<$<BOOL:${WIN32}>:cli/win32_unicode_support.h>
@@ -424,6 +427,7 @@ if(WAVPACK_BUILD_PROGRAMS)
 			$<$<BOOL:${USE_LIBICONV}>:ENABLE_LIBICONV>
 			$<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS>
 			$<$<BOOL:${WAVPACK_ENABLE_THREADS}>:ENABLE_THREADS>
+			$<$<BOOL:${WAVPACK_ENABLE_SANDBOX}>:ENABLE_SANDBOX>
 			"PACKAGE_VERSION=\"${PROJECT_VERSION}\""
 			"VERSION_OS=\"${CMAKE_SYSTEM_NAME}\""
 	)
@@ -444,6 +448,8 @@ if(WAVPACK_BUILD_PROGRAMS)
 		cli/dsdiff_write.c
 		cli/dsf_write.c
 		cli/utils.c
+		cli/sandbox.h
+		cli/sandbox.c
 		cli/md5.c
 		$<$<BOOL:${WIN32}>:cli/win32_unicode_support.h>
 		$<$<BOOL:${WIN32}>:cli/win32_unicode_support.c>
@@ -453,6 +459,7 @@ if(WAVPACK_BUILD_PROGRAMS)
 			$<$<BOOL:${USE_LIBICONV}>:ENABLE_LIBICONV>
 			$<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS>
 			$<$<BOOL:${WAVPACK_ENABLE_THREADS}>:ENABLE_THREADS>
+			$<$<BOOL:${WAVPACK_ENABLE_SANDBOX}>:ENABLE_SANDBOX>
 			"PACKAGE_VERSION=\"${PROJECT_VERSION}\""
 			"VERSION_OS=\"${CMAKE_SYSTEM_NAME}\""
 	)
@@ -624,6 +631,7 @@ add_feature_info(BUILD_SHARED_LIBS BUILD_SHARED_LIBS "Build shared library.")
 add_feature_info(BUILD_TESTING BUILD_TESTING "Build tests.")
 add_feature_info(WAVPACK_ENABLE_LEGACY WAVPACK_ENABLE_LEGACY "Decode legacy (< 4.0) WavPack files.")
 add_feature_info(WAVPACK_ENABLE_DSD WAVPACK_ENABLE_DSD "Enable support for WavPack DSD files.")
+add_feature_info(WAVPACK_ENABLE_SANDBOX WAVPACK_ENABLE_SANDBOX "Limit file access of wavpack and wvunpack (Linux only).")
 add_feature_info(WAVPACK_ENABLE_THREADS WAVPACK_ENABLE_THREADS "Enable support for threading in libwavpack.")
 add_feature_info(WAVPACK_INSTALL_CMAKE_MODULE WAVPACK_INSTALL_CMAKE_MODULE "Generate and install CMake package configuration module.")
 

@@ -134,6 +134,12 @@ AS_IF([test "x${enable_threads}" != "xno"], [
 AC_SUBST([LIBTHREAD])
 AM_CONDITIONAL([ENABLE_THREADS], [test "x${enable_threads}" != "xno"])
 
+AC_ARG_ENABLE([sandbox],
+  [AS_HELP_STRING([--enable-sandbox], [limit file access of wavpack and wvunpack (Linux only)])])
+AS_IF([test "x${enable_sandbox}" = "xyes"], [
+  AC_DEFINE([ENABLE_SANDBOX])
+])
+
 AC_ARG_ENABLE([rpath],
   [AS_HELP_STRING([--enable-rpath], [hardcode library path in executables])])
 AM_CONDITIONAL([ENABLE_RPATH], [test "x${enable_rpath}" = "xyes"])
