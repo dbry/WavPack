@@ -3199,8 +3199,12 @@ static int repack_file (char *infilename, char *outfilename, char *out2filename,
     if (loc_config.qmode & QMODE_REORDERED_CHANS) {
         uint32_t layout = WavpackGetChannelLayout (infile, NULL);
         unsigned char order [256];
+        int i;
 
         if (layout & 0xff) {
+            for (i = 0; i < sizeof (order); ++i)      // in case the file does not have a reordering string
+                order [i] = i;
+
             WavpackGetChannelLayout (infile, order);
             WavpackSetChannelLayout (outfile, layout, order);
         }
