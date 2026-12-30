@@ -83,6 +83,9 @@ static const char *help =
 #else
 " Usage:\n"
 "    WVTAG [-options] file[.wv] [...]\n\n"
+"    wvtag appends .wv to filenames without an extension. Tag listing\n"
+"    needs seekable input. For a regular file named track, use\n"
+"    wvtag -l - < track\n\n"
 "    Multiple input files may be specified. All options and operations\n"
 "    specified are applied to each file in this order: clean, import,\n"
 "    delete, write, extract, list.\n\n"
