@@ -146,7 +146,7 @@ WavpackContext *WavpackOpenFileInputEx64 (WavpackStreamReader64 *reader, void *w
 
                         seek_eof_information (wpc, &final_index, FALSE);
 
-                        if (final_index != -1)
+                        if (final_index != -1 && final_index > wpc->initial_index)
                             wpc->total_samples = final_index - wpc->initial_index;
                     }
                 }
