@@ -47,12 +47,17 @@ void pack_init (WavpackStream *wps)
         wps->analysis_pass.delta = 2;
     }
     else if (wps->wpc->config.shaping_weight) {
-        int32_t weight = (int32_t) floor (wps->wpc->config.shaping_weight * 1024.0 + 0.5);
+        double scaled = floor (wps->wpc->config.shaping_weight * 1024.0 + 0.5);
+        int32_t weight = 0;
 
-        if (weight <= -1000)
+        if (scaled <= -1000.0)
             weight = -1000;
+        else if (scaled >= 1024.0)
+            weight = 1024;
+        else if (scaled > -1000.0 && scaled < 1024.0)
+            weight = (int32_t) scaled;
 
-        wps->dc.shaping_acc [0] = wps->dc.shaping_acc [1] = weight << 16;
+        wps->dc.shaping_acc [0] = wps->dc.shaping_acc [1] = weight * 65536;
     }
 
     if (!wps->wpc->config.xmode)

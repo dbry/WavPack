@@ -204,6 +204,11 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
     int num_chans = config->num_channels;
     int stream_index, i;
 
+    if (wpc->streams) {
+        strcpy (wpc->error_message, "configuration already set!");
+        return FALSE;
+    }
+
     if (config->sample_rate <= 0) {
         strcpy (wpc->error_message, "sample rate cannot be zero or negative!");
         return FALSE;
@@ -307,19 +312,24 @@ int WavpackSetConfiguration64 (WavpackContext *wpc, WavpackConfig *config, int64
         }
 
         if (config->flags & CONFIG_HYBRID_FLAG) {
+            double target_bps;
+
             flags |= HYBRID_FLAG | HYBRID_BITRATE | HYBRID_BALANCE;
 
             if (wpc->config.flags & (CONFIG_CROSS_DECORR | CONFIG_OPTIMIZE_WVC))
                 flags |= CROSS_DECORR;
 
-            if (config->flags & CONFIG_BITRATE_KBPS) {
-                bps = (uint32_t) floor (config->bitrate * 256000.0 / config->sample_rate / config->num_channels + 0.5);
-
-                if (bps > (64 << 8))
-                    bps = 64 << 8;
-            }
+            if (config->flags & CONFIG_BITRATE_KBPS)
+                target_bps = config->bitrate * 256000.0 / config->sample_rate / config->num_channels + 0.5;
             else
-                bps = (uint32_t) floor (config->bitrate * 256.0 + 0.5);
+                target_bps = config->bitrate * 256.0 + 0.5;
+
+            if (target_bps >= (64 << 8))
+                bps = 64 << 8;
+            else if (target_bps > 0.0)
+                bps = (uint32_t) floor (target_bps);
+            else
+                bps = 0;
 
             // the noise-shaping override is used to specify a fixed shaping value, or to select no shaping
 
@@ -555,6 +565,16 @@ static int write_metadata_block (WavpackContext *wpc);
 int WavpackPackInit (WavpackContext *wpc)
 {
     int stream_index;
+
+    if (!wpc->streams || !wpc->num_streams) {
+        strcpy (wpc->error_message, "configuration not set!");
+        return FALSE;
+    }
+
+    if (wpc->max_samples) {
+        strcpy (wpc->error_message, "packer already initialized!");
+        return FALSE;
+    }
 
     if (wpc->metabytes > 16384)             // 16384 bytes still leaves plenty of room for audio
         write_metadata_block (wpc);         //  in this block (otherwise write a special one)
@@ -936,7 +956,7 @@ static int create_riff_header (WavpackContext *wpc, int64_t total_samples, void 
     wavhdr.FormatTag = format;
     wavhdr.NumChannels = num_channels;
     wavhdr.SampleRate = sample_rate;
-    wavhdr.BytesPerSecond = sample_rate * num_channels * bytes_per_sample;
+    wavhdr.BytesPerSecond = (uint32_t) sample_rate * num_channels * bytes_per_sample;
     wavhdr.BlockAlign = bytes_per_sample * num_channels;
     wavhdr.BitsPerSample = bits_per_sample;
 
