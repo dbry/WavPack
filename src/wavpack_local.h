@@ -118,6 +118,7 @@ typedef struct {
     ID3_Tag id3_tag;
     APE_Tag_Hdr ape_tag_hdr;
     unsigned char *ape_tag_data;
+    int cursor_item, cursor_offset, cursor_counts [2];  // APEv2 item last found by index (see tag_utils.c)
 } M_Tag;
 
 // or-values for "flags"

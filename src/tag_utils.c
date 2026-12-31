@@ -208,6 +208,7 @@ int WavpackDeleteTagItem (WavpackContext *wpc, const char *item)
 
                 m_tag->ape_tag_hdr.length = (int32_t)(d - m_tag->ape_tag_data) + sizeof (APE_Tag_Hdr);
                 m_tag->ape_tag_hdr.item_count--;
+                m_tag->cursor_item = 0;
                 return 1;
             }
             else
@@ -259,9 +260,25 @@ static int get_ape_tag_item (M_Tag *m_tag, const char *item, char *value, int si
 {
     unsigned char *p = m_tag->ape_tag_data;
     unsigned char *q = p + m_tag->ape_tag_hdr.length - sizeof (APE_Tag_Hdr);
-    int i;
+    int i = 0;
 
-    for (i = 0; i < m_tag->ape_tag_hdr.item_count && q - p > 8; ++i) {
+    // Programs that list the items get each name by index and then look up its value
+    // by name, so check the item last found by index first (it has already been
+    // validated). This makes listing linear instead of quadratic in the number of
+    // items. Item names should be unique, so this finds the same item as a scan from
+    // the beginning would (only with duplicate names can it find a later one).
+
+    if (m_tag->cursor_item) {
+        unsigned char *c = p + m_tag->cursor_offset;
+        int flags = c[4] + (c[5] << 8) + (c[6] << 16) + ((uint32_t) c[7] << 24);
+
+        if (((flags & 6) >> 1) == type && !stricmp (item, (char *) c + 8)) {
+            p = c;
+            i = m_tag->cursor_item - 1;
+        }
+    }
+
+    for (; i < m_tag->ape_tag_hdr.item_count && q - p > 8; ++i) {
         int vsize, flags, isize;
 
         vsize = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
@@ -350,10 +367,25 @@ static int get_ape_tag_item_indexed (M_Tag *m_tag, int index, char *item, int si
 {
     unsigned char *p = m_tag->ape_tag_data;
     unsigned char *q = p + m_tag->ape_tag_hdr.length - sizeof (APE_Tag_Hdr);
-    int i;
+    int i = 0, counts [2] = { 0, 0 };
 
-    for (i = 0; i < m_tag->ape_tag_hdr.item_count && index >= 0 && q - p > 8; ++i) {
-        int vsize, flags, isize;
+    if (index < 0)
+        return 0;
+
+    // Items can only be found by scanning from the beginning, so remember where the
+    // last one found by index was and continue from there when a later item is
+    // requested. This makes counting and listing the items linear instead of quadratic.
+
+    if (m_tag->cursor_item && index >= m_tag->cursor_counts [type]) {
+        p += m_tag->cursor_offset;
+        i = m_tag->cursor_item - 1;
+        counts [0] = m_tag->cursor_counts [0];
+        counts [1] = m_tag->cursor_counts [1];
+    }
+
+    for (; i < m_tag->ape_tag_hdr.item_count && q - p > 8; ++i) {
+        unsigned char *item_start = p;
+        int vsize, flags, isize, item_type;
 
         vsize = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
         flags = p[0] + (p[1] << 8) + (p[2] << 16) + ((uint32_t) p[3] << 24); p += 4;
@@ -362,7 +394,13 @@ static int get_ape_tag_item_indexed (M_Tag *m_tag, int index, char *item, int si
         if (vsize < 0 || vsize > m_tag->ape_tag_hdr.length || p + isize + vsize + 1 > q)
             break;
 
-        if (isize && vsize && ((flags & 6) >> 1) == type && !index--) {
+        item_type = (flags & 6) >> 1;
+
+        if (isize && vsize && item_type == type && counts [type] == index) {
+            m_tag->cursor_offset = (int)(item_start - m_tag->ape_tag_data);
+            m_tag->cursor_item = i + 1;
+            m_tag->cursor_counts [0] = counts [0];
+            m_tag->cursor_counts [1] = counts [1];
 
             if (!item || !size)
                 return isize;
@@ -381,8 +419,11 @@ static int get_ape_tag_item_indexed (M_Tag *m_tag, int index, char *item, int si
             else
                 return 0;
         }
-        else
-            p += isize + vsize + 1;
+
+        if (isize && vsize && item_type <= APE_TAG_TYPE_BINARY)
+            counts [item_type]++;
+
+        p += isize + vsize + 1;
     }
 
     return 0;
@@ -463,6 +504,7 @@ static int append_ape_tag_item (WavpackContext *wpc, const char *item, const cha
 
         m_tag->ape_tag_hdr.item_count++;
         m_tag->ape_tag_hdr.length += new_item_len;
+        m_tag->cursor_item = 0;
         p = m_tag->ape_tag_data = (unsigned char*)realloc (m_tag->ape_tag_data, m_tag->ape_tag_hdr.length);
         p += m_tag->ape_tag_hdr.length - sizeof (APE_Tag_Hdr) - new_item_len;
 
