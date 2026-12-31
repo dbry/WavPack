@@ -52,7 +52,7 @@ void pack_init (WavpackStream *wps)
         if (weight <= -1000)
             weight = -1000;
 
-        wps->dc.shaping_acc [0] = wps->dc.shaping_acc [1] = weight << 16;
+        wps->dc.shaping_acc [0] = wps->dc.shaping_acc [1] = weight * 65536;
     }
 
     if (!wps->wpc->config.xmode)

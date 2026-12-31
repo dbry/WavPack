@@ -936,7 +936,7 @@ static int create_riff_header (WavpackContext *wpc, int64_t total_samples, void 
     wavhdr.FormatTag = format;
     wavhdr.NumChannels = num_channels;
     wavhdr.SampleRate = sample_rate;
-    wavhdr.BytesPerSecond = sample_rate * num_channels * bytes_per_sample;
+    wavhdr.BytesPerSecond = (uint32_t) sample_rate * num_channels * bytes_per_sample;
     wavhdr.BlockAlign = bytes_per_sample * num_channels;
     wavhdr.BitsPerSample = bits_per_sample;
 
